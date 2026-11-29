@@ -100,7 +100,7 @@ export class ServiceReportsController {
   }
 
   @Delete(':id')
-  @Roles(Role.EMPLOYEE)
+  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Delete an owned draft report' })
   @ResponseMessage('Draft report deleted')

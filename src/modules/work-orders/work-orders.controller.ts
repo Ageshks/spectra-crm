@@ -79,7 +79,7 @@ export class WorkOrdersController {
   }
 
   @Patch(':id/manager')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Assign a manager to a work order' })
   @ResponseMessage('Manager assigned')

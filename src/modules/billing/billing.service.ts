@@ -45,7 +45,7 @@ export class BillingService {
   }
 
   async updateConfig(dto: UpdateBillingConfigDto, actor: AuthUser) {
-    if (actor.role !== Role.ADMIN && actor.role !== Role.SUPER_ADMIN) throw new ForbiddenException('Only admins can update billing configuration');
+    if (actor.role !== Role.ADMIN && actor.role !== Role.MANAGER && actor.role !== Role.SUPER_ADMIN) throw new ForbiddenException('Only admins and managers can update billing configuration');
     if (!actor.companyId) throw new BadRequestException('Company context is required');
     if (dto.managerCanAddCharges !== undefined) await this.settings.set('BILLING_MANAGER_CHARGE_ENTRY_ENABLED', String(dto.managerCanAddCharges), 'Allow managers to edit billing drafts', actor.companyId);
     if (dto.allowSelfApproval !== undefined) await this.settings.set('BILLING_ALLOW_SELF_APPROVAL', String(dto.allowSelfApproval), 'Allow invoice creators to approve their own billing', actor.companyId);
@@ -66,13 +66,11 @@ export class BillingService {
     if (actor.role === Role.EMPLOYEE && !await this.isSupervisor(actor) && !work.assignments.some((a) => a.employeeId === actor.employeeId && !['CANCELLED', 'TRANSFERRED'].includes(a.status))) {
       throw new ForbiddenException('You are not assigned to this work order');
     }
-    if (actor.role === Role.MANAGER && work.managerId !== actor.managerId) throw new ForbiddenException('Work order is outside your authorized team');
     return work;
   }
 
   private async canAddCharges(actor: AuthUser, companyId: string): Promise<void> {
-    if (actor.role === Role.SUPER_ADMIN || actor.role === Role.ADMIN || actor.role === Role.EMPLOYEE) return;
-    if (actor.role === Role.MANAGER && await this.settings.getBoolean('BILLING_MANAGER_CHARGE_ENTRY_ENABLED', false, companyId)) return;
+    if (actor.role === Role.SUPER_ADMIN || actor.role === Role.ADMIN || actor.role === Role.MANAGER || actor.role === Role.EMPLOYEE) return;
     throw new ForbiddenException('You cannot add billing charges');
   }
 
@@ -219,7 +217,6 @@ export class BillingService {
       ...(actor.role === Role.SUPER_ADMIN ? {} : { companyId: actor.companyId ?? '__none__' }),
       ...(actor.role === Role.EMPLOYEE && !await this.isSupervisor(actor) ? { createdById: actor.id } : {}),
       ...(actor.role === Role.CUSTOMER ? { customer: { userId: actor.id }, status: ServiceInvoiceStatus.FINALIZED } : {}),
-      ...(actor.role === Role.MANAGER ? { workOrder: { managerId: actor.managerId ?? '__none__' } } : {}),
       ...(status ? { status } : {}), ...(workOrderId ? { workOrderId } : {}),
     };
     const invoices = await this.prisma.serviceInvoice.findMany({ where, include: includeInvoice, orderBy: { createdAt: 'desc' }, take: 100 });
@@ -251,7 +248,6 @@ export class BillingService {
     if (actor.role !== Role.ADMIN && actor.role !== Role.MANAGER && actor.role !== Role.SUPER_ADMIN && !supervisor) throw new ForbiddenException('Approval permission required');
     const invoice = await this.accessInvoice(id, actor);
     if (invoice.status !== ServiceInvoiceStatus.PENDING_APPROVAL) throw new BadRequestException('Only submitted billing can be approved or rejected');
-    if (actor.role === Role.MANAGER && invoice.workOrder.managerId !== actor.managerId) throw new ForbiddenException('Invoice is outside your authorized team');
     const allowSelf = await this.settings.getBoolean('BILLING_ALLOW_SELF_APPROVAL', false, invoice.companyId);
     if (!allowSelf && invoice.createdById === actor.id) throw new ForbiddenException('You cannot approve billing that you created');
     const status = approve ? ServiceInvoiceStatus.APPROVED : ServiceInvoiceStatus.REJECTED;
@@ -267,7 +263,7 @@ export class BillingService {
   }
 
   async finalize(id: string, actor: AuthUser) {
-    if (actor.role !== Role.ADMIN && actor.role !== Role.SUPER_ADMIN) throw new ForbiddenException('Only admins can finalize invoices');
+    if (actor.role !== Role.ADMIN && actor.role !== Role.MANAGER && actor.role !== Role.SUPER_ADMIN) throw new ForbiddenException('Only admins and managers can finalize invoices');
     const invoice = await this.accessInvoice(id, actor);
     if (invoice.status !== ServiceInvoiceStatus.APPROVED) throw new BadRequestException('Only approved billing can be finalized');
     const finalized = await this.prisma.$transaction(async (tx) => {
@@ -323,7 +319,6 @@ export class BillingService {
       include: { invoice: { include: { workOrder: { select: { id: true, managerId: true } } } } },
     });
     if (!adjustment) throw new NotFoundException('Invoice adjustment not found');
-    if (actor.role === Role.MANAGER && adjustment.invoice.workOrder.managerId !== actor.managerId) throw new ForbiddenException('Adjustment is outside your authorized team');
     if (adjustment.status !== InvoiceAdjustmentStatus.PENDING_APPROVAL) throw new BadRequestException('Only pending adjustments can be approved or rejected');
     if (!await this.settings.getBoolean('BILLING_ALLOW_SELF_APPROVAL', false, adjustment.invoice.companyId) && adjustment.createdById === actor.id) throw new ForbiddenException('You cannot approve an adjustment you created');
     const status = approve ? InvoiceAdjustmentStatus.APPROVED : InvoiceAdjustmentStatus.REJECTED;
@@ -338,7 +333,7 @@ export class BillingService {
   }
 
   async finalizeAdjustment(adjustmentId: string, actor: AuthUser) {
-    if (actor.role !== Role.ADMIN && actor.role !== Role.SUPER_ADMIN) throw new ForbiddenException('Only admins can finalize invoice adjustments');
+    if (actor.role !== Role.ADMIN && actor.role !== Role.MANAGER && actor.role !== Role.SUPER_ADMIN) throw new ForbiddenException('Only admins and managers can finalize invoice adjustments');
     const adjustment = await this.prisma.invoiceAdjustment.findFirst({
       where: { id: adjustmentId, ...(actor.role === Role.SUPER_ADMIN ? {} : { invoice: { companyId: actor.companyId ?? '__none__' } }) },
       include: { invoice: true },
@@ -377,7 +372,6 @@ export class BillingService {
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
     if (actor.role === Role.EMPLOYEE && !await this.isSupervisor(actor) && invoice.createdById !== actor.id) throw new ForbiddenException('Invoice is outside your authorized billing');
-    if (actor.role === Role.MANAGER && invoice.workOrder.managerId !== actor.managerId) throw new ForbiddenException('Invoice is outside your authorized team');
     return invoice;
   }
 

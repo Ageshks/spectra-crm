@@ -101,9 +101,6 @@ export class WorkOrdersService {
         throw new ForbiddenException('You are not assigned to this work order');
       }
     }
-    if (actor.role === Role.MANAGER && workOrder.managerId && workOrder.managerId !== actor.managerId) {
-      throw new ForbiddenException('You are not authorized to access this work order');
-    }
     return workOrder;
   }
 
@@ -267,9 +264,6 @@ export class WorkOrdersService {
     }
     if (actor.role === Role.EMPLOYEE && (query.mine ?? true)) {
       and.push({ assignments: { some: { employee: { userId: actor.id } } } });
-    }
-    if (actor.role === Role.MANAGER) {
-      and.push({ OR: [{ managerId: actor.managerId ?? '__none__' }, { managerId: null }] });
     }
 
     const where: Prisma.WorkOrderWhereInput = {

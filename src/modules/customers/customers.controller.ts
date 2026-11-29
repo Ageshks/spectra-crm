@@ -64,7 +64,7 @@ export class CustomersController {
   }
 
   @Patch(':id')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Update customer details' })
   @ResponseMessage('Customer updated')
@@ -77,7 +77,7 @@ export class CustomersController {
   }
 
   @Patch(':id/addresses/:addressId')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiOperation({ summary: 'Update a customer service location' })
   @ResponseMessage('Customer service location updated')
   updateCustomerAddress(
@@ -91,7 +91,7 @@ export class CustomersController {
 
   @Post(':id/reset-password')
   @Post(':id/password-reset')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiOperation({ summary: 'Email a password reset OTP to the customer' })
   @ResponseMessage('Password reset code sent to the customer email')
   async requestPasswordReset(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {

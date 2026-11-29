@@ -399,12 +399,6 @@ export class OvertimeService {
       include: overtimeInclude,
     });
     if (!record) throw new NotFoundException('Overtime record not found');
-    if (actor.role === Role.MANAGER) {
-      const managerId = await this.attendance.resolveManagerId(actor);
-      if (record.managerId === managerId) {
-        throw new ForbiddenException('You are not authorized to decide this overtime record');
-      }
-    }
     this.assertCompany(record, actor);
     if (record.status !== OvertimeStatus.PENDING) {
       throw new BadRequestException(`Overtime is already ${record.status}`);
@@ -439,9 +433,6 @@ export class OvertimeService {
       include: overtimeInclude,
     });
     if (!record) throw new NotFoundException('Overtime record not found');
-    if (actor.role === Role.MANAGER && (!record.employeeId || record.managerId === actor.managerId)) {
-      throw new ForbiddenException('You are not authorized to pay this overtime record');
-    }
     this.assertCompany(record, actor);
     if (record.status !== OvertimeStatus.APPROVED) {
       throw new BadRequestException('Only approved overtime can be paid');

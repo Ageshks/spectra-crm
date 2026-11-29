@@ -14,7 +14,7 @@ export class DashboardController {
   constructor(private readonly dashboard: DashboardService) {}
 
   @Get('admin')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiOperation({ summary: 'Admin overview: customers, bookings, work orders, maintenance, workforce' })
   @ResponseMessage('Admin dashboard retrieved')
   admin(@CurrentUser() user: AuthUser) {

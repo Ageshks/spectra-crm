@@ -232,15 +232,10 @@ export class EnquiriesService {
 
   async list(query: ListEnquiriesDto, actor: AuthUser): Promise<PaginatedResult<unknown>> {
     const { skip, take, page, limit, sortBy, sortOrder, search } = normalizePagination(query);
-    const scopeFilter =
-      actor.role === Role.MANAGER
-        ? { OR: [{ assignedManagerId: actor.managerId ?? '__none__' }, { assignedManagerId: null }] }
-        : {};
     const where: Prisma.EnquiryWhereInput = {
       ...(actor.role === Role.SUPER_ADMIN ? {} : { companyId: actor.companyId ?? '__none__' }),
       ...(query.status ? { status: query.status } : {}),
       ...(query.assignedManagerId ? { assignedManagerId: query.assignedManagerId } : {}),
-      ...scopeFilter,
       ...(search
         ? {
             OR: [

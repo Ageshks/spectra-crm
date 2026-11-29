@@ -70,9 +70,6 @@ export class DesignationsService {
   }
 
   async update(id: string, dto: UpdateDesignationDto, actorId: string, actorRole: Role): Promise<unknown> {
-    if (actorRole === Role.MANAGER && dto.isActive === false) {
-      throw new ForbiddenException('Only admins can deactivate designations');
-    }
     const existing = await this.prisma.designation.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Designation not found');
     const name = dto.name?.trim();

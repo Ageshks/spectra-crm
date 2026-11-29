@@ -185,9 +185,6 @@ export class WorkTransfersService {
     });
     if (!workOrder) throw new NotFoundException('Work order not found');
     if (actor.role !== Role.SUPER_ADMIN && actor.companyId !== workOrder.companyId) throw new ForbiddenException('Work order is outside your company');
-    if (actor.role === Role.MANAGER && workOrder.managerId !== actor.managerId) {
-      throw new ForbiddenException('You can only reassign work orders managed by you');
-    }
     if (
       workOrder.status === WorkOrderStatus.COMPLETED ||
       workOrder.status === WorkOrderStatus.APPROVED ||
@@ -299,9 +296,6 @@ export class WorkTransfersService {
       include: { ...transferInclude, workOrder: { include: { manager: true } } },
     });
     if (!transfer) throw new NotFoundException('Transfer not found');
-    if (actor.role === Role.MANAGER && transfer.workOrder.managerId !== actor.managerId) {
-      throw new ForbiddenException('You are not authorized to decide this transfer');
-    }
     if (actor.role !== Role.SUPER_ADMIN && actor.companyId !== transfer.workOrder.companyId) {
       throw new ForbiddenException('Transfer is outside your company');
     }
@@ -438,9 +432,6 @@ export class WorkTransfersService {
         OR: [{ fromEmployeeId: actor.employeeId }, { toEmployeeId: actor.employeeId }],
       });
     }
-    if (actor.role === Role.MANAGER) {
-      and.push({ workOrder: { managerId: actor.managerId ?? '__none__' } });
-    }
     if (actor.role !== Role.SUPER_ADMIN) and.push({ workOrder: { companyId: actor.companyId ?? '__none__' } });
 
     const where: Prisma.WorkTransferWhereInput = {
@@ -470,9 +461,6 @@ export class WorkTransfersService {
     });
     if (!transfer) throw new NotFoundException('Transfer not found');
     if (actor.role === Role.EMPLOYEE && transfer.fromEmployeeId !== actor.employeeId && transfer.toEmployeeId !== actor.employeeId) {
-      throw new ForbiddenException('You are not authorized to access this transfer');
-    }
-    if (actor.role === Role.MANAGER && transfer.workOrder.managerId !== actor.managerId) {
       throw new ForbiddenException('You are not authorized to access this transfer');
     }
     return transfer;

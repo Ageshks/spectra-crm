@@ -66,7 +66,7 @@ export class OvertimeController {
   }
 
   @Patch(':id/payment')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Record payment for approved overtime (admin only)' })
   @ResponseMessage('Overtime payment recorded')

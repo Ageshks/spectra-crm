@@ -24,7 +24,7 @@ export class BillingController {
   config(@CurrentUser() actor: AuthUser) { return this.billing.getConfig(actor); }
 
   @Put('config')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ResponseMessage('Billing configuration updated')
   updateConfig(@Body() dto: UpdateBillingConfigDto, @CurrentUser() actor: AuthUser) { return this.billing.updateConfig(dto, actor); }
 
@@ -90,7 +90,7 @@ export class BillingController {
   reject(@Param('id', ParseUUIDPipe) id: string, @Body() dto: RejectInvoiceDto, @CurrentUser() actor: AuthUser) { return this.billing.decide(id, false, dto.remarks, actor); }
 
   @Post(':id/finalize')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiOperation({ summary: 'Finalize approved billing and expose it to the customer' })
   @ResponseMessage('Invoice finalized')
   finalize(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() actor: AuthUser) { return this.billing.finalize(id, actor); }
@@ -111,7 +111,7 @@ export class BillingController {
   rejectAdjustment(@Param('adjustmentId', ParseUUIDPipe) id: string, @Body() dto: RejectInvoiceDto, @CurrentUser() actor: AuthUser) { return this.billing.decideAdjustment(id, false, dto.remarks, actor); }
 
   @Post('adjustments/:adjustmentId/finalize')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ResponseMessage('Invoice adjustment finalized')
   finalizeAdjustment(@Param('adjustmentId', ParseUUIDPipe) id: string, @CurrentUser() actor: AuthUser) { return this.billing.finalizeAdjustment(id, actor); }
 

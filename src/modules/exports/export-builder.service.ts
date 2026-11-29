@@ -236,9 +236,6 @@ export class ExportBuilderService {
     }
     if (actor.role === Role.CUSTOMER) and.push({ customerId: actor.customerId ?? '__none__' });
     if (actor.role === Role.EMPLOYEE) and.push({ assignments: { some: { employee: { userId: actor.id } } } });
-    if (actor.role === Role.MANAGER) {
-      and.push({ OR: [{ managerId: actor.managerId ?? '__none__' }, { managerId: null }] });
-    }
     const where: Prisma.WorkOrderWhereInput = and.length ? { AND: and } : {};
     const items = await this.prisma.workOrder.findMany({
       where,
@@ -289,7 +286,7 @@ export class ExportBuilderService {
     const dto = await this.validateFilters(ListAttendanceDto, rawFilters);
     const and: Prisma.AttendanceWhereInput[] = [];
     if (actor.role !== Role.SUPER_ADMIN) and.push({ OR: [{ employee: { companyId: actor.companyId ?? '__none__' } }, { manager: { companyId: actor.companyId ?? '__none__' } }] });
-    if (actor.role === Role.EMPLOYEE || actor.role === Role.MANAGER) {
+    if (actor.role === Role.EMPLOYEE) {
       and.push(await this.resolveStaffWhere(actor));
     } else {
       if (dto.employeeId) and.push({ employeeId: dto.employeeId });
@@ -368,15 +365,6 @@ export class ExportBuilderService {
     }
     if (actor.role === Role.EMPLOYEE) {
       and.push({ employeeId: await this.attendance.resolveEmployeeId(actor) });
-    } else if (actor.role === Role.MANAGER) {
-      const managerId = await this.attendance.resolveManagerId(actor);
-      and.push({
-        OR: [
-          { managerId },
-          { employee: { assignments: { some: { workOrder: { managerId } } } } },
-        ],
-      });
-      if (dto.employeeId) and.push({ employeeId: dto.employeeId });
     } else if (dto.employeeId) {
       and.push({ employeeId: dto.employeeId });
     }
@@ -536,12 +524,10 @@ export class ExportBuilderService {
     rowLimit: number,
   ): Promise<FetchResult> {
     const dto = await this.validateFilters(ListEnquiriesDto, rawFilters);
-    const scopeFilter = actor.role === Role.MANAGER ? { OR: [{ assignedManagerId: actor.id }, { assignedManagerId: null }] } : {};
     const where: Prisma.EnquiryWhereInput = {
       ...(actor.role === Role.SUPER_ADMIN ? {} : { companyId: actor.companyId ?? '__none__' }),
       ...(dto.status ? { status: dto.status } : {}),
       ...(dto.assignedManagerId ? { assignedManagerId: dto.assignedManagerId } : {}),
-      ...scopeFilter,
     };
     const items = await this.prisma.enquiry.findMany({
       where,

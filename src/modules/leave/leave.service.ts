@@ -54,7 +54,6 @@ export class LeaveService {
       select: { id: true, companyId: true },
     });
     if (!employee) throw new ForbiddenException('Employee is outside your company');
-    if (actor.role === Role.MANAGER && !await this.isInManagerTeam(employeeId, actor.managerId)) throw new ForbiddenException('Employee is outside your team');
     const start = new Date(dto.startDate);
     const end = new Date(dto.endDate);
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {

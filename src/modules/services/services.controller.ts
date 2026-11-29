@@ -24,7 +24,7 @@ export class ServicesController {
   }
 
   @Post()
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiOperation({ summary: 'Create a service' })
   @ResponseMessage('Service created')
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateServiceDto) {
@@ -40,7 +40,7 @@ export class ServicesController {
   }
 
   @Patch(':id')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Update a service' })
   @ResponseMessage('Service updated')
@@ -53,7 +53,7 @@ export class ServicesController {
   }
 
   @Patch(':id/status')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Activate / deactivate a service' })
   @ResponseMessage('Service status updated')

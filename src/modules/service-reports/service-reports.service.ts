@@ -95,9 +95,6 @@ export class ServiceReportsService {
         throw new ForbiddenException('Only approved reports are visible to customers');
       }
     }
-    if (actor.role === Role.MANAGER && report.workOrder.managerId && report.workOrder.managerId !== actor.managerId) {
-      throw new ForbiddenException('You are not authorized to access this report');
-    }
     if (actor.role !== Role.SUPER_ADMIN && report.workOrder.companyId !== actor.companyId) {
       throw new ForbiddenException('Report is outside your company');
     }
@@ -129,9 +126,6 @@ export class ServiceReportsService {
     if (query.employeeId) and.push({ employeeId: query.employeeId });
     if (actor.role === Role.EMPLOYEE) {
       and.push({ employee: { userId: actor.id } });
-    }
-    if (actor.role === Role.MANAGER) {
-      and.push({ workOrder: { OR: [{ managerId: actor.managerId ?? '__none__' }, { managerId: null }] } });
     }
     if (actor.role !== Role.SUPER_ADMIN) and.push({ workOrder: { companyId: actor.companyId ?? '__none__' } });
     if (actor.role === Role.CUSTOMER) {
@@ -374,6 +368,9 @@ export class ServiceReportsService {
   }
 
   async deleteDraft(id: string, actor: AuthUser): Promise<{ deleted: true }> {
+    if (actor.role !== Role.ADMIN && actor.role !== Role.SUPER_ADMIN) {
+      throw new ForbiddenException('Only admins can delete service reports');
+    }
     const report = await this.load(id);
     this.assertAccess(report, actor);
     if (report.status !== ServiceReportStatus.DRAFT) {

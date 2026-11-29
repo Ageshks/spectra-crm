@@ -28,7 +28,7 @@ export class ServiceCategoriesController {
   }
 
   @Post()
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiOperation({ summary: 'Create a service category' })
   @ResponseMessage('Category created')
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateCategoryDto) {
@@ -44,7 +44,7 @@ export class ServiceCategoriesController {
   }
 
   @Patch(':id')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Update a category' })
   @ResponseMessage('Category updated')

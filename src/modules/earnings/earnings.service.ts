@@ -62,17 +62,13 @@ export class EarningsService {
       return [employee.id];
     }
     if (actor.role === Role.MANAGER) {
-      if (!actor.managerId) throw new ForbiddenException('Manager profile not found');
       if (employeeId) {
-        const assignment = await this.prisma.workAssignment.findFirst({
-          where: { employeeId, workOrder: { companyId: actor.companyId ?? '__none__', managerId: actor.managerId } },
-          select: { id: true },
-        });
-        if (!assignment) throw new ForbiddenException('Employee is outside your authorized team');
+        const employee = await this.prisma.employee.findFirst({ where: { id: employeeId, companyId: actor.companyId ?? '__none__' }, select: { id: true } });
+        if (!employee) throw new ForbiddenException('Employee is outside your company');
         return [employeeId];
       }
       const employees = await this.prisma.employee.findMany({
-        where: { companyId: actor.companyId ?? '__none__', assignments: { some: { workOrder: { companyId: actor.companyId ?? '__none__', managerId: actor.managerId } } } },
+        where: { companyId: actor.companyId ?? '__none__' },
         select: { id: true },
         distinct: ['id'],
       });

@@ -149,7 +149,7 @@ export class EnquiriesController {
   }
 
   @Post(':id/assign')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Assign an enquiry to a manager' })
   @ResponseMessage('Enquiry assigned')
@@ -175,7 +175,7 @@ export class EnquiriesController {
   }
 
   @Post(':id/convert')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Convert an enquiry into a booking and optionally create an assigned work order' })
   @ResponseMessage('Enquiry converted to booking')

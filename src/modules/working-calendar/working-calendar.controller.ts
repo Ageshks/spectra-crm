@@ -24,7 +24,7 @@ export class WorkingCalendarController {
   }
 
   @Put(':year')
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
   @ApiParam({ name: 'year', example: 2026 })
   @ApiOperation({ summary: 'Save working days, holidays, and calendar events' })
   @ResponseMessage('Working calendar saved')

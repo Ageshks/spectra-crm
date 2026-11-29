@@ -53,9 +53,6 @@ export class WorkPhotosService {
     if (actor.role !== Role.SUPER_ADMIN && actor.companyId !== workOrder.companyId) throw new ForbiddenException('Work order is outside your company');
     if (actor.role === Role.SUPER_ADMIN || actor.role === Role.ADMIN) return;
     if (actor.role === Role.MANAGER) {
-      if (!actor.managerId || workOrder.managerId !== actor.managerId) {
-        throw new ForbiddenException('You are not authorized to access this work order');
-      }
       return;
     }
     if (actor.role === Role.EMPLOYEE) {
@@ -168,9 +165,6 @@ export class WorkPhotosService {
     if (actor.role === Role.EMPLOYEE) {
       and.push({ workOrder: { assignments: { some: { employee: { userId: actor.id } } } } });
     }
-    if (actor.role === Role.MANAGER) {
-      and.push({ workOrder: { managerId: actor.managerId ?? '__none__' } });
-    }
     if (actor.role !== Role.SUPER_ADMIN && actor.role !== Role.ADMIN) and.push({ workOrder: { companyId: actor.companyId ?? '__none__' } });
     const where: Prisma.WorkPhotoWhereInput = and.length ? { AND: and } : {};
     const [items, total] = await this.prisma.$transaction([
@@ -189,7 +183,7 @@ export class WorkPhotosService {
   }
 
   async remove(id: string, actor: AuthUser): Promise<{ removed: boolean }> {
-    if (actor.role !== Role.ADMIN && actor.role !== Role.SUPER_ADMIN && actor.role !== Role.EMPLOYEE) {
+    if (actor.role !== Role.ADMIN && actor.role !== Role.SUPER_ADMIN) {
       throw new ForbiddenException('You are not allowed to delete work photos');
     }
     const photo = await this.prisma.workPhoto.findUnique({
@@ -204,14 +198,6 @@ export class WorkPhotosService {
       },
     });
     if (!photo) throw new NotFoundException('Photo not found');
-    if (actor.role === Role.EMPLOYEE) {
-      if (!photo.serviceReport || photo.serviceReport.employee.userId !== actor.id) {
-        throw new ForbiddenException('You can only remove photos from your own service report');
-      }
-      if (photo.serviceReport.status !== 'DRAFT' && photo.serviceReport.status !== 'CORRECTION_REQUIRED') {
-        throw new ForbiddenException('Photos can only be changed in a draft or correction-required report');
-      }
-    }
     await this.assertAccess(photo.workOrderId, actor);
     await this.prisma.workPhoto.delete({ where: { id } });
     await this.storage.delete(photo.imageUrl);

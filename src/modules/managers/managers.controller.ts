@@ -11,7 +11,7 @@ import { ManagersService } from './managers.service';
 @ApiTags('managers')
 @ApiBearerAuth()
 @Controller('managers')
-@Roles(Role.ADMIN, Role.SUPER_ADMIN)
+@Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
 export class ManagersController {
   constructor(private readonly managers: ManagersService) {}
 

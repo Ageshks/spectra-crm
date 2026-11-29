@@ -268,7 +268,7 @@ export class EmployeesService {
 
   async getById(id: string, actor?: AuthUser): Promise<unknown> {
     const employee = await this.prisma.employee.findFirst({
-      where: { id, ...(actor && actor.role !== Role.SUPER_ADMIN ? { companyId: actor.companyId ?? '__none__' } : {}), ...(actor?.role === Role.MANAGER ? { assignments: { some: { workOrder: { managerId: actor.managerId ?? '__none__' } } } } : {}) },
+      where: { id, ...(actor && actor.role !== Role.SUPER_ADMIN ? { companyId: actor.companyId ?? '__none__' } : {}) },
       select: employeeSelect,
     });
     if (!employee) throw new NotFoundException('Employee not found');
@@ -462,7 +462,6 @@ export class EmployeesService {
       where: {
         id: employeeId,
         ...(actor.role === Role.SUPER_ADMIN ? {} : { companyId: actor.companyId ?? '__none__' }),
-        ...(actor.role === Role.MANAGER ? { assignments: { some: { workOrder: { managerId: actor.managerId ?? '__none__' } } } } : {}),
       },
       select: { id: true },
     });
