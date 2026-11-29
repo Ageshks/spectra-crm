@@ -353,14 +353,6 @@ export class OvertimeService {
     }
     if (actor.role === Role.EMPLOYEE) {
       and.push({ employeeId: await this.attendance.resolveEmployeeId(actor) });
-    } else if (actor.role === Role.MANAGER) {
-      const managerId = await this.attendance.resolveManagerId(actor);
-      and.push({
-        OR: [
-          { managerId },
-          { employee: { assignments: { some: { workOrder: { managerId } } } } },
-        ],
-      });
     } else if (query.employeeId) {
       and.push({ employeeId: query.employeeId });
     }
@@ -397,12 +389,6 @@ export class OvertimeService {
         throw new ForbiddenException('You cannot access another employee record');
       }
     }
-    if (actor.role === Role.MANAGER) {
-      const managerId = await this.attendance.resolveManagerId(actor);
-      if (record.managerId !== managerId && !await this.isInManagerTeam(record.employeeId, managerId)) {
-        throw new ForbiddenException('You are not authorized to access this overtime record');
-      }
-    }
     this.assertCompany(record, actor);
     return record;
   }
@@ -415,7 +401,7 @@ export class OvertimeService {
     if (!record) throw new NotFoundException('Overtime record not found');
     if (actor.role === Role.MANAGER) {
       const managerId = await this.attendance.resolveManagerId(actor);
-      if (record.managerId === managerId || !await this.isInManagerTeam(record.employeeId, managerId)) {
+      if (record.managerId === managerId) {
         throw new ForbiddenException('You are not authorized to decide this overtime record');
       }
     }
@@ -453,7 +439,7 @@ export class OvertimeService {
       include: overtimeInclude,
     });
     if (!record) throw new NotFoundException('Overtime record not found');
-    if (actor.role === Role.MANAGER && (!record.employeeId || !await this.isInManagerTeam(record.employeeId, actor.managerId))) {
+    if (actor.role === Role.MANAGER && (!record.employeeId || record.managerId === actor.managerId)) {
       throw new ForbiddenException('You are not authorized to pay this overtime record');
     }
     this.assertCompany(record, actor);
@@ -510,12 +496,4 @@ export class OvertimeService {
     }
   }
 
-  private async isInManagerTeam(employeeId: string | null, managerId?: string): Promise<boolean> {
-    if (!employeeId || !managerId) return false;
-    const assignment = await this.prisma.workAssignment.findFirst({
-      where: { employeeId, workOrder: { managerId } },
-      select: { id: true },
-    });
-    return !!assignment;
-  }
 }

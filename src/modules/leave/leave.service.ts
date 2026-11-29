@@ -115,9 +115,6 @@ export class LeaveService {
     } else if (query.employeeId) {
       and.push({ employeeId: query.employeeId });
     }
-    if (actor.role === Role.MANAGER) {
-      and.push({ employee: { assignments: { some: { workOrder: { managerId: actor.managerId ?? '__none__' } } } } });
-    }
     if (query.status) and.push({ status: query.status });
     if (query.leaveType) and.push({ leaveType: query.leaveType });
     const where: Prisma.LeaveWhereInput = {
@@ -144,9 +141,6 @@ export class LeaveService {
         throw new ForbiddenException('You cannot access another employee record');
       }
     }
-    if (actor.role === Role.MANAGER && !await this.isInManagerTeam(record.employeeId, actor.managerId)) {
-      throw new ForbiddenException('You are not authorized to access this leave request');
-    }
     if (actor.role !== Role.SUPER_ADMIN && (await this.prisma.employee.findUnique({ where: { id: record.employeeId }, select: { companyId: true } }))?.companyId !== actor.companyId) {
       throw new ForbiddenException('Leave request is outside your company');
     }
@@ -159,9 +153,6 @@ export class LeaveService {
       include: { employee: { include: { user: { select: { id: true } } } } },
     });
     if (!record) throw new NotFoundException('Leave request not found');
-    if (actor.role === Role.MANAGER && !await this.isInManagerTeam(record.employeeId, actor.managerId)) {
-      throw new ForbiddenException('You are not authorized to decide this leave request');
-    }
     const employeeCompany = await this.prisma.employee.findUnique({ where: { id: record.employeeId }, select: { companyId: true } });
     if (actor.role !== Role.SUPER_ADMIN && employeeCompany?.companyId !== actor.companyId) throw new ForbiddenException('Leave request is outside your company');
     if (record.status !== LeaveStatus.PENDING) {
@@ -204,12 +195,4 @@ export class LeaveService {
     return updated;
   }
 
-  private async isInManagerTeam(employeeId: string, managerId?: string): Promise<boolean> {
-    if (!managerId) return false;
-    const assignment = await this.prisma.workAssignment.findFirst({
-      where: { employeeId, workOrder: { managerId } },
-      select: { id: true },
-    });
-    return !!assignment;
-  }
 }

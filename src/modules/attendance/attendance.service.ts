@@ -198,8 +198,8 @@ export class AttendanceService {
       if (!('managerId' in manager)) throw new ForbiddenException('Manager profile not found');
       and.push({
         OR: [
-          { managerId: manager.managerId },
-          { employee: { assignments: { some: { workOrder: { managerId: manager.managerId } } } } },
+          { manager: { companyId: actor.companyId ?? '__none__' } },
+          { employee: { companyId: actor.companyId ?? '__none__' } },
         ],
       });
     } else {
@@ -237,13 +237,9 @@ export class AttendanceService {
       const employeeId = await this.resolveEmployeeId(actor);
       if (record.employeeId !== employeeId) throw new ForbiddenException('You cannot access another staff attendance record');
     } else if (actor.role === Role.MANAGER) {
-      const staff = await this.resolveStaff(actor);
-      if (!('managerId' in staff)) throw new ForbiddenException('Manager profile not found');
-      const inTeam = record.managerId === staff.managerId || (record.employeeId !== null && !!await this.prisma.workAssignment.findFirst({
-        where: { employeeId: record.employeeId, workOrder: { managerId: staff.managerId } },
-        select: { id: true },
-      }));
-      if (!inTeam) throw new ForbiddenException('You cannot access attendance outside your team');
+      if (record.employee?.companyId !== actor.companyId && record.manager?.companyId !== actor.companyId) {
+        throw new ForbiddenException('Attendance is outside your company');
+      }
     } else if (actor.role !== Role.SUPER_ADMIN && record.employee?.companyId !== actor.companyId && record.manager?.companyId !== actor.companyId) {
       throw new ForbiddenException('Attendance record is outside your company');
     }
