@@ -40,6 +40,11 @@ export class CreateAdminUserDto {
 
 export class UpdateMeDto {
   @IsOptional()
+  @IsEmail()
+  @MaxLength(255)
+  email?: string;
+
+  @IsOptional()
   @IsString()
   @MaxLength(100)
   firstName?: string;

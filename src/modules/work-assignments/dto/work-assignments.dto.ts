@@ -92,10 +92,10 @@ export class CreateTransferDto {
 
   @Expose()
   @Transform(({ value, obj }) => value ?? obj.requestedEmployeeId)
+  @IsOptional()
   @IsUUID()
   @IsString()
-  @IsNotEmpty()
-  toEmployeeId!: string;
+  toEmployeeId?: string;
 
   @IsOptional()
   @IsUUID()
@@ -138,6 +138,10 @@ export class ManagerReassignDto {
 export class TransferDecisionDto {
   @IsIn(['APPROVED', 'REJECTED'] as WorkTransferStatus[])
   decision!: WorkTransferStatus;
+
+  @IsOptional()
+  @IsUUID()
+  toEmployeeId?: string;
 
   @IsOptional()
   @IsString()

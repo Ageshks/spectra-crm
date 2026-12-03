@@ -43,6 +43,7 @@ import { WorkAssignmentsModule } from './modules/work-assignments/work-assignmen
 import { WorkOrdersModule } from './modules/work-orders/work-orders.module';
 import { WorkPhotosModule } from './modules/work-photos/work-photos.module';
 import { WorkingCalendarModule } from './modules/working-calendar/working-calendar.module';
+import { OfficeTasksModule } from './modules/office-tasks/office-tasks.module';
 import { QueuesModule } from './queues/queues.module';
 
 @Module({
@@ -92,6 +93,7 @@ import { QueuesModule } from './queues/queues.module';
     MaintenanceModule,
     WorkPhotosModule,
     WorkingCalendarModule,
+    OfficeTasksModule,
     UploadsModule,
   ],
   providers: [

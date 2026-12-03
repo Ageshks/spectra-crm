@@ -45,7 +45,8 @@ const overtimeInclude = {
   approvedBy: { select: { id: true, firstName: true, lastName: true } },
 } satisfies Prisma.OvertimeInclude;
 
-const STANDARD_SHIFT_MINUTES = 8 * 60 + 30;
+const STANDARD_SHIFT_MINUTES = 8 * 60;
+const OVERTIME_APPLICATION_WINDOW_MINUTES = 45;
 const OVERTIME_REMINDER_LEAD_MINUTES = 10;
 type OvertimeOwner = { employeeId: string; managerId?: never } | { managerId: string; employeeId?: never };
 
@@ -118,6 +119,13 @@ export class OvertimeService {
       throw new BadRequestException('You can request overtime during an active shift only while you have work in progress');
     }
     const endTime = record.checkOutTime ?? new Date();
+    const overtimeDeadline = new Date(
+      record.checkInTime.getTime() +
+        (STANDARD_SHIFT_MINUTES + OVERTIME_APPLICATION_WINDOW_MINUTES) * 60_000,
+    );
+    if (new Date() > overtimeDeadline) {
+      throw new BadRequestException('The 45-minute overtime application window has closed');
+    }
     const elapsedMinutes = Math.floor(
       (endTime.getTime() - record.checkInTime.getTime()) / 60_000,
     );
@@ -128,7 +136,7 @@ export class OvertimeService {
       }
     } else if (elapsedMinutes <= requiredMinutes) {
       throw new BadRequestException(
-        'Overtime requires more than 8 hours 30 minutes from check-in, including the break',
+        'Overtime requires more than 8 hours from check-in',
       );
     }
     const durationMinutes = autoCheckedOut ? dto.requestedMinutes! : elapsedMinutes - requiredMinutes;
@@ -174,6 +182,9 @@ export class OvertimeService {
     ]);
     const now = new Date();
     const eligibleAt = attendance?.checkInTime ? new Date(attendance.checkInTime.getTime() + STANDARD_SHIFT_MINUTES * 60_000) : null;
+    const applicationDeadline = eligibleAt
+      ? new Date(eligibleAt.getTime() + OVERTIME_APPLICATION_WINDOW_MINUTES * 60_000)
+      : null;
     const existing = attendance ? await this.prisma.overtime.findFirst({
       where: { attendanceId: attendance.id, status: { not: OvertimeStatus.REJECTED } },
       include: overtimeInclude,
@@ -193,8 +204,10 @@ export class OvertimeService {
       checkInTime: attendance?.checkInTime ?? null,
       checkOutTime: attendance?.checkOutTime ?? null,
       eligibleAt,
+      applicationDeadline,
       hasOngoingWork: ongoingWork,
       canApply: !!attendance?.checkInTime && !existing && now >= (eligibleAt ?? now) &&
+        now <= (applicationDeadline ?? now) &&
         ongoingWork && (elapsedMinutes > STANDARD_SHIFT_MINUTES || autoCheckedOut),
       existingRequest: existing,
     };
@@ -273,7 +286,7 @@ export class OvertimeService {
       await this.notifications.notify({
         userId,
         title: 'Overtime application reminder',
-        message: 'Your 8 hours 30 minutes shift ends in 10 minutes, including your break. Finish active work before the shift ends. If work will continue past the shift, open Overtime in your staff profile and submit an overtime request.',
+        message: 'Your 8-hour shift ends in 10 minutes. Finish active work before the shift ends. If work will continue past the shift, open Overtime in your staff profile and submit an overtime request.',
         type: NotificationType.OVERTIME_REMINDER,
         referenceType: 'overtime_reminder',
         referenceId: attendance.id,
@@ -282,7 +295,7 @@ export class OvertimeService {
   }
 
   /** Automatically check out employees after their standard shift and notify them once. */
-  @Cron('* * * * *', { name: 'attendance-eight-and-a-half-hour-auto-checkout', timeZone: 'Asia/Kolkata' })
+  @Cron('* * * * *', { name: 'attendance-eight-hour-auto-checkout', timeZone: 'Asia/Kolkata' })
   async autoCheckoutAfterStandardShift(): Promise<void> {
     const threshold = new Date(Date.now() - STANDARD_SHIFT_MINUTES * 60_000);
     const attendances = await this.prisma.attendance.findMany({
@@ -331,8 +344,8 @@ export class OvertimeService {
         userId,
         title: 'Attendance automatically checked out',
         message: hasOngoingWork
-          ? 'Your attendance was checked out after 8 hours 30 minutes. Work is still in progress; request overtime approval from your work profile.'
-          : 'Your attendance was checked out automatically after 8 hours 30 minutes.',
+          ? 'Your attendance was checked out after 8 hours. Work is still in progress; request overtime approval from your work profile.'
+          : 'Your attendance was checked out automatically after 8 hours.',
         type: NotificationType.ATTENDANCE_AUTO_CHECKOUT,
         referenceType: hasOngoingWork ? 'overtime_reminder' : 'attendance',
         referenceId: attendance.id,

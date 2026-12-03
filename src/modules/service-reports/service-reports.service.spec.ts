@@ -1,9 +1,15 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { ForbiddenException } from '@nestjs/common';
 import { Role, WorkOrderStatus } from '@prisma/client';
-import { ServiceReportsService } from './service-reports.service';
+import { normalizePdfText, ServiceReportsService } from './service-reports.service';
 
 describe('ServiceReportsService assignment ownership', () => {
+  it('replaces unsupported PDF glyphs without rendering replacement question marks', () => {
+    expect(normalizePdfText('Pump – café… ✓ location')).toBe(
+      'Pump - cafe... location',
+    );
+  });
+
   const actor = {
     id: 'staff-user-id',
     email: 'staff@example.test',

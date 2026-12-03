@@ -50,38 +50,42 @@ function setup(attendanceRecord: Record<string, unknown> | null = null) {
 }
 
 describe('OvertimeService shift length', () => {
-  it('includes the one-hour break in the 8 hours 30 minutes shift', async () => {
+  it('allows overtime applications during the 45-minute window after 8 hours', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-12T08:31:00.000Z'));
     const record = {
       id: 'attendance-1',
       employeeId,
       date: shiftStart,
       checkInTime: shiftStart,
-      checkOutTime: new Date('2026-11-12T09:31:00.000Z'),
-      workingMinutes: 571,
+      checkOutTime: new Date('2026-11-12T08:31:00.000Z'),
+      workingMinutes: 511,
     };
     const { service, prisma, actor } = setup(record);
 
-    await service.request({
-      date: '2026-11-12',
-      breakMinutes: 60,
-    }, actor);
-
-    expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        durationMinutes: 61,
-        breakMinutes: 60,
-      }),
-    }));
+    try {
+      await service.request({ date: '2026-11-12', breakMinutes: 60 }, actor);
+      expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          durationMinutes: 31,
+          breakMinutes: 60,
+        }),
+      }));
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('allows a manager with in-progress managed work to request overtime', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-12T08:30:00.000Z'));
     const record = {
       id: 'manager-attendance-1',
       managerId: 'manager-1',
       date: shiftStart,
       checkInTime: shiftStart,
-      checkOutTime: new Date('2026-11-12T09:00:00.000Z'),
-      workingMinutes: 540,
+      checkOutTime: new Date('2026-11-12T08:30:00.000Z'),
+      workingMinutes: 510,
     };
     const { service, prisma } = setup(record);
     const actor = {
@@ -93,19 +97,22 @@ describe('OvertimeService shift length', () => {
       isActive: true,
     };
 
-    await service.request({ date: '2026-11-12' }, actor);
-
-    expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        managerId: 'manager-1',
-        attendanceId: 'manager-attendance-1',
-        durationMinutes: 30,
-        breakMinutes: 60,
-      }),
-    }));
+    try {
+      await service.request({ date: '2026-11-12' }, actor);
+      expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          managerId: 'manager-1',
+          attendanceId: 'manager-attendance-1',
+          durationMinutes: 30,
+          breakMinutes: 60,
+        }),
+      }));
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
-  it('automatically checks out at 510 minutes', async () => {
+  it('automatically checks out at 480 minutes', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-11-12T12:00:00.000Z'));
     const checkInTime = new Date('2026-11-12T02:00:00.000Z');
@@ -121,15 +128,15 @@ describe('OvertimeService shift length', () => {
       await service.autoCheckoutAfterStandardShift();
       expect(prisma.attendance.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: expect.objectContaining({
-          checkInTime: { lte: new Date('2026-11-12T03:30:00.000Z') },
+          checkInTime: { lte: new Date('2026-11-12T04:00:00.000Z') },
         }),
       }));
       expect(prisma.attendance.updateMany).toHaveBeenCalledWith({
         where: { id: 'attendance-1', checkOutTime: null },
-        data: { checkOutTime: new Date('2026-11-12T10:30:00.000Z'), workingMinutes: 510 },
+        data: { checkOutTime: new Date('2026-11-12T10:00:00.000Z'), workingMinutes: 480 },
       });
       expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
-        message: 'Your attendance was checked out automatically after 8 hours 30 minutes.',
+        message: 'Your attendance was checked out automatically after 8 hours.',
       }));
     } finally {
       jest.useRealTimers();
@@ -139,7 +146,7 @@ describe('OvertimeService shift length', () => {
   it('sends one overtime reminder ten minutes before the standard shift threshold', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-11-12T12:00:00.000Z'));
-    const checkInTime = new Date('2026-11-12T03:39:30.000Z');
+    const checkInTime = new Date('2026-11-12T04:09:30.000Z');
     const { service, prisma, notifications } = setup();
     prisma.attendance.findMany.mockResolvedValue([{
       id: 'attendance-1',
@@ -154,8 +161,8 @@ describe('OvertimeService shift length', () => {
       expect(prisma.attendance.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: expect.objectContaining({
           checkInTime: {
-            gt: new Date('2026-11-12T03:39:00.000Z'),
-            lte: new Date('2026-11-12T03:40:00.000Z'),
+            gt: new Date('2026-11-12T04:09:00.000Z'),
+            lte: new Date('2026-11-12T04:10:00.000Z'),
           },
         }),
       }));
@@ -169,21 +176,27 @@ describe('OvertimeService shift length', () => {
     }
   });
 
-  it('rejects overtime before the full 8 hours 30 minutes shift is complete', async () => {
+  it('rejects overtime before the 8-hour shift is complete', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-12T07:59:00.000Z'));
     const record = {
       id: 'attendance-1',
       employeeId,
       date: shiftStart,
       checkInTime: shiftStart,
-      checkOutTime: new Date('2026-11-12T08:29:00.000Z'),
-      workingMinutes: 509,
+      checkOutTime: new Date('2026-11-12T07:59:00.000Z'),
+      workingMinutes: 479,
     };
     const { service, prisma, actor } = setup(record);
 
-    await expect(service.request({
-      date: '2026-11-12',
-      breakMinutes: 60,
-    }, actor)).rejects.toBeInstanceOf(BadRequestException);
-    expect(prisma.overtime.create).not.toHaveBeenCalled();
+    try {
+      await expect(service.request({
+        date: '2026-11-12',
+        breakMinutes: 60,
+      }, actor)).rejects.toBeInstanceOf(BadRequestException);
+      expect(prisma.overtime.create).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

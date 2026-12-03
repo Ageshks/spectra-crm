@@ -119,6 +119,12 @@ export class UsersService {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found');
 
+    const email = dto.email?.trim().toLowerCase();
+    if (email && email !== user.email) {
+      const clash = await this.prisma.user.findUnique({ where: { email } });
+      if (clash) throw new BadRequestException('Email address is already in use');
+    }
+
     if (dto.phone) {
       const clash = await this.prisma.user.findFirst({
         where: { phone: dto.phone, NOT: { id: userId } },
@@ -126,14 +132,17 @@ export class UsersService {
       if (clash) throw new BadRequestException('Phone number is already in use');
     }
 
-    const updated = await this.prisma.user.update({ where: { id: userId }, data: dto });
+    const updated = await this.prisma.user.update({
+      where: { id: userId },
+      data: { ...dto, ...(email ? { email } : {}) },
+    });
     await this.audit.log({
       action: 'UPDATE_PROFILE',
       module: 'users',
       entity: 'User',
       entityId: userId,
       userId,
-      oldValues: { firstName: user.firstName, lastName: user.lastName, phone: user.phone },
+      oldValues: { firstName: user.firstName, lastName: user.lastName, email: user.email, phone: user.phone },
       newValues: dto as Prisma.InputJsonValue,
     });
     return pickUser(updated);

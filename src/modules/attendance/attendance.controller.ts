@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -6,7 +6,7 @@ import { ResponseMessage } from '../../common/decorators/response-message.decora
 import { Roles } from '../../common/decorators/roles.decorator';
 import { AuthUser } from '../../common/types/auth.types';
 import { AttendanceService } from './attendance.service';
-import { CheckInDto, CheckOutDto, ListAttendanceDto } from './dto/attendance.dto';
+import { CheckInDto, CheckOutDto, ListAttendanceDto, RegularizeAttendanceDto } from './dto/attendance.dto';
 
 @ApiTags('attendance')
 @ApiBearerAuth()
@@ -46,6 +46,14 @@ export class AttendanceController {
   @ResponseMessage('Attendance retrieved')
   list(@CurrentUser() user: AuthUser, @Query() query: ListAttendanceDto) {
     return this.attendance.list(query, user);
+  }
+
+  @Patch('regularize')
+  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Create or correct a staff attendance status' })
+  @ResponseMessage('Attendance regularized')
+  regularize(@CurrentUser() user: AuthUser, @Body() dto: RegularizeAttendanceDto) {
+    return this.attendance.regularize(dto, user);
   }
 
   @Get(':id')

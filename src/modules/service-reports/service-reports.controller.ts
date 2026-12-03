@@ -57,7 +57,7 @@ export class ServiceReportsController {
   }
 
   @Get(':id/pdf')
-  @Roles(Role.MANAGER, Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.CUSTOMER, Role.MANAGER, Role.ADMIN, Role.SUPER_ADMIN)
   @ApiParam({ name: 'id', format: 'uuid' })
   @ApiOperation({ summary: 'Download a service report PDF' })
   async pdf(

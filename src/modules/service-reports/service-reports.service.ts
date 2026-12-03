@@ -63,6 +63,21 @@ const reportInclude = {
   },
 } satisfies Prisma.ServiceReportInclude;
 
+export function normalizePdfText(value: string): string {
+  return value
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[\u2018\u2019\u201a\u201b]/g, "'")
+    .replace(/[\u201c\u201d\u201e\u201f]/g, '"')
+    .replace(/\u2026/g, '...')
+    .replace(/[\u2022\u00b7]/g, '*')
+    .replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 @Injectable()
 export class ServiceReportsService {
   constructor(
@@ -699,7 +714,7 @@ export class ServiceReportsService {
       'RECOMMENDATIONS', 'COMPLETION REMARKS', 'ATTACHED PHOTOS', 'RECORDED LOCATIONS',
     ]);
     const printableLines = inputLines.flatMap((input) => {
-      const ascii = input.replace(/[^\x20-\x7E]/g, '?');
+      const ascii = normalizePdfText(input);
       const words = ascii.split(/\s+/).filter(Boolean);
       if (!words.length) return [''];
       const wrapped: string[] = [];

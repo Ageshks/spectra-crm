@@ -1,5 +1,5 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
+import { Prisma, Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.module';
 import { SettingsService } from '../../common/settings/settings.module';
 import { AuthUser } from '../../common/types/auth.types';
@@ -113,6 +113,9 @@ export class WorkingCalendarService {
   }
 
   async save(year: number, dto: SaveWorkingCalendarDto, actor: AuthUser): Promise<WorkingCalendar> {
+    if (actor.role !== Role.ADMIN && actor.role !== Role.SUPER_ADMIN) {
+      throw new ForbiddenException('Only admins can edit the working calendar');
+    }
     supportedYear(year);
     if (!actor.companyId) throw new BadRequestException('Company context is required to save the working calendar');
     const startDate = this.dateOnly(dto.startDate);

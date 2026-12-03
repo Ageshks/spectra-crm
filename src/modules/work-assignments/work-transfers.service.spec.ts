@@ -1,7 +1,7 @@
 import { Role, WorkAssignmentStatus, WorkOrderStatus, WorkTransferStatus } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { CreateTransferDto } from './dto/work-assignments.dto';
+import { CreateTransferDto, TransferDecisionDto } from './dto/work-assignments.dto';
 import { WorkTransfersService } from './work-transfers.service';
 
 describe('WorkTransfersService employee request contract', () => {
@@ -10,6 +10,26 @@ describe('WorkTransfersService employee request contract', () => {
       workOrderId: '00000000-0000-4000-8000-000000000001',
       requestedEmployeeId: '00000000-0000-4000-8000-000000000002',
       reason: 'Technician unavailable - schedule conflict',
+    });
+
+    expect(await validate(dto)).toHaveLength(0);
+    expect(dto.toEmployeeId).toBe('00000000-0000-4000-8000-000000000002');
+  });
+
+  it('allows an employee to request manager reassignment without selecting a target', async () => {
+    const dto = plainToInstance(CreateTransferDto, {
+      workOrderId: '00000000-0000-4000-8000-000000000001',
+      reason: 'Technician unavailable because of an emergency',
+    });
+
+    expect(await validate(dto)).toHaveLength(0);
+    expect(dto.toEmployeeId).toBeUndefined();
+  });
+
+  it('accepts a manager-selected employee when approving a reassignment', async () => {
+    const dto = plainToInstance(TransferDecisionDto, {
+      decision: WorkTransferStatus.APPROVED,
+      toEmployeeId: '00000000-0000-4000-8000-000000000002',
     });
 
     expect(await validate(dto)).toHaveLength(0);
@@ -96,6 +116,143 @@ describe('WorkTransfersService employee request contract', () => {
           reason: 'Technician unavailable',
           status: WorkTransferStatus.PENDING,
         }),
+      }),
+    );
+  });
+
+  it('stores an unassigned request for the manager to reassign', async () => {
+    const transfer = {
+      id: 'transfer-2',
+      workOrderId: 'work-order-1',
+      fromEmployeeId: 'source-employee',
+      toEmployeeId: null,
+      status: WorkTransferStatus.PENDING,
+    };
+    const prisma = {
+      workOrder: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'work-order-1',
+          workOrderNumber: 'WO-1',
+          companyId: 'company-1',
+          status: WorkOrderStatus.ASSIGNED,
+          manager: null,
+        }),
+      },
+      workAssignment: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'assignment-1',
+          workOrderId: 'work-order-1',
+          employeeId: 'source-employee',
+          status: WorkAssignmentStatus.ASSIGNED,
+        }),
+      },
+      employee: { findUnique: jest.fn() },
+      workTransfer: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(transfer),
+      },
+      user: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const service = new WorkTransfersService(
+      prisma as never,
+      { log: jest.fn().mockResolvedValue(undefined) } as never,
+      { notifyMany: jest.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    await service.request(
+      {
+        workOrderId: 'work-order-1',
+        reason: 'Technician unavailable because of an emergency',
+      },
+      {
+        id: 'source-user',
+        email: 'source@example.test',
+        role: Role.EMPLOYEE,
+        isActive: true,
+        companyId: 'company-1',
+        employeeId: 'source-employee',
+      },
+    );
+
+    expect(prisma.employee.findUnique).not.toHaveBeenCalled();
+    expect(prisma.workTransfer.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          toEmployeeId: null,
+          status: WorkTransferStatus.PENDING,
+        }),
+      }),
+    );
+  });
+
+  it('approves an unassigned request using the manager-selected employee', async () => {
+    const transfer = {
+      id: 'transfer-3',
+      workOrderId: 'work-order-1',
+      fromEmployeeId: 'source-employee',
+      toEmployeeId: null,
+      status: WorkTransferStatus.PENDING,
+      note: null,
+      workOrder: { id: 'work-order-1', companyId: 'company-1', workOrderNumber: 'WO-1' },
+      fromEmployee: { user: { id: 'source-user' } },
+      toEmployee: null,
+    };
+    const approved = { ...transfer, toEmployeeId: 'target-employee', status: WorkTransferStatus.APPROVED };
+    const prisma = {
+      workTransfer: {
+        findUnique: jest.fn().mockResolvedValue(transfer),
+        update: jest.fn().mockResolvedValue(approved),
+      },
+      employee: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'target-employee',
+          user: { id: 'target-user' },
+        }),
+      },
+      workAssignment: {
+        count: jest.fn().mockResolvedValue(0),
+        findFirst: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 'assignment-1' })
+          .mockResolvedValueOnce(null),
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+      $transaction: jest.fn((queries: Promise<unknown>[]) => Promise.all(queries)),
+    };
+    const service = new WorkTransfersService(
+      prisma as never,
+      { log: jest.fn().mockResolvedValue(undefined) } as never,
+      { notifyMany: jest.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    await service.decide(
+      'transfer-3',
+      {
+        decision: WorkTransferStatus.APPROVED,
+        toEmployeeId: 'target-employee',
+      },
+      {
+        id: 'manager-user',
+        email: 'manager@example.test',
+        role: Role.MANAGER,
+        isActive: true,
+        companyId: 'company-1',
+      },
+    );
+
+    expect(prisma.employee.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 'target-employee' }),
+      }),
+    );
+    expect(prisma.workTransfer.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ toEmployeeId: 'target-employee' }),
+      }),
+    );
+    expect(prisma.workAssignment.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ employeeId: 'target-employee' }),
       }),
     );
   });

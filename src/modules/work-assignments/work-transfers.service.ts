@@ -101,23 +101,25 @@ export class WorkTransfersService {
     if (dto.toEmployeeId === actor.employeeId) {
       throw new BadRequestException('You cannot transfer work to yourself');
     }
-    const target = await this.prisma.employee.findUnique({
-      where: { id: dto.toEmployeeId },
-      include: {
-        user: { select: { id: true, isActive: true } },
-        designationRecord: { select: { id: true, name: true, isActive: true, canUseFieldApp: true } },
-      },
-    });
-    if (
-      !target ||
-      target.companyId !== workOrder.companyId ||
-      !target.user.isActive ||
-      !target.designationRecord?.isActive ||
-      !target.designationRecord.canUseFieldApp
-    ) {
-      throw new BadRequestException('Target employee is not an active eligible field technician or temp staff member');
+    if (dto.toEmployeeId) {
+      const target = await this.prisma.employee.findUnique({
+        where: { id: dto.toEmployeeId },
+        include: {
+          user: { select: { id: true, isActive: true } },
+          designationRecord: { select: { id: true, name: true, isActive: true, canUseFieldApp: true } },
+        },
+      });
+      if (
+        !target ||
+        target.companyId !== workOrder.companyId ||
+        !target.user.isActive ||
+        !target.designationRecord?.isActive ||
+        !target.designationRecord.canUseFieldApp
+      ) {
+        throw new BadRequestException('Target employee is not an active eligible field technician or temp staff member');
+      }
+      await this.assertEmployeeAvailable(target.id);
     }
-    await this.assertEmployeeAvailable(target.id);
 
     const pending = await this.prisma.workTransfer.findFirst({
       where: { workOrderId: workOrder.id, fromEmployeeId: actor.employeeId, status: WorkTransferStatus.PENDING },
@@ -130,7 +132,7 @@ export class WorkTransfersService {
       data: {
         workOrderId: workOrder.id,
         fromEmployeeId: actor.employeeId,
-        toEmployeeId: dto.toEmployeeId,
+        toEmployeeId: dto.toEmployeeId ?? null,
         requestedById: actor.id,
         reason: dto.reason?.trim() || 'Technician unavailable',
         note: dto.note,
@@ -148,7 +150,7 @@ export class WorkTransfersService {
       newValues: {
         workOrderId: workOrder.id,
         fromEmployeeId: actor.employeeId,
-        toEmployeeId: dto.toEmployeeId,
+        toEmployeeId: dto.toEmployeeId ?? null,
         reason: dto.reason?.trim() || 'Technician unavailable',
       },
     });
@@ -165,7 +167,7 @@ export class WorkTransfersService {
       managerIds.map((m) => ({
         userId: m.id,
         title: 'Transfer request',
-        message: `Transfer requested for ${workOrder.workOrderNumber}: ${dto.reason}`,
+        message: `Reassignment requested for ${workOrder.workOrderNumber}: ${dto.reason?.trim() || 'Technician unavailable'}`,
         type: NotificationType.WORK_TRANSFER_REQUESTED,
         referenceType: 'workTransfer',
         referenceId: transfer.id,
@@ -322,18 +324,24 @@ export class WorkTransfersService {
       return rejected;
     }
 
+    const targetEmployeeId = dto.toEmployeeId ?? transfer.toEmployeeId;
+    if (!targetEmployeeId) {
+      throw new BadRequestException('Choose an eligible staff member before approving this request');
+    }
+
     const eligibleTarget = await this.prisma.employee.findFirst({
       where: {
-        id: transfer.toEmployeeId,
+        id: targetEmployeeId,
+        companyId: transfer.workOrder.companyId,
         user: { isActive: true },
         designationRecord: { is: { isActive: true, canUseFieldApp: true } },
       },
-      select: { id: true },
+      select: { id: true, user: { select: { id: true } } },
     });
     if (!eligibleTarget) {
       throw new BadRequestException('Transfer target is no longer an active eligible field technician or temp staff member');
     }
-    await this.assertEmployeeAvailable(transfer.toEmployeeId);
+    await this.assertEmployeeAvailable(targetEmployeeId);
 
     // Approve: move the assignment to the target employee atomically.
     const assignment = await this.prisma.workAssignment.findFirst({
@@ -343,7 +351,7 @@ export class WorkTransfersService {
       throw new BadRequestException('Original assignment no longer exists');
     }
     const targetAlready = await this.prisma.workAssignment.findFirst({
-      where: { workOrderId: transfer.workOrderId, employeeId: transfer.toEmployeeId },
+      where: { workOrderId: transfer.workOrderId, employeeId: targetEmployeeId },
     });
     if (targetAlready) {
       throw new BadRequestException('Target employee is already assigned to this work order');
@@ -354,6 +362,7 @@ export class WorkTransfersService {
         where: { id },
         data: {
           status: WorkTransferStatus.APPROVED,
+          toEmployeeId: targetEmployeeId,
           approvedById: actor.id,
           approvedAt: new Date(),
           note: dto.note ? `${transfer.note ?? ''}\nDecision: ${dto.note}`.trim() : transfer.note,
@@ -363,12 +372,13 @@ export class WorkTransfersService {
       this.prisma.workAssignment.update({
         where: { id: assignment.id },
         data: {
-          employeeId: transfer.toEmployeeId,
+          employeeId: targetEmployeeId,
           status: WorkAssignmentStatus.ASSIGNED,
           acceptedAt: null,
           startedAt: null,
           completedAt: null,
           assignedAt: new Date(),
+          assignedById: actor.id,
         },
       }),
     ]);
@@ -380,9 +390,12 @@ export class WorkTransfersService {
       entityId: id,
       userId: actor.id,
       oldValues: { status: WorkTransferStatus.PENDING, employeeId: transfer.fromEmployeeId },
-      newValues: { status: WorkTransferStatus.APPROVED, employeeId: transfer.toEmployeeId },
+      newValues: { status: WorkTransferStatus.APPROVED, employeeId: targetEmployeeId },
     });
-    await this.notifyDecision(transfer, actor, true, dto.note);
+    await this.notifyDecision({
+      ...transfer,
+      toEmployee: { user: { id: eligibleTarget.user.id } },
+    }, actor, true, dto.note);
     return approved;
   }
 
@@ -390,7 +403,7 @@ export class WorkTransfersService {
     transfer: {
       workOrder: { id: string; workOrderNumber: string };
       fromEmployee: { user: { id: string } };
-      toEmployee: { user: { id: string } };
+      toEmployee: { user: { id: string } } | null;
     },
     actor: AuthUser,
     approved: boolean,
@@ -406,7 +419,7 @@ export class WorkTransfersService {
         referenceType: 'workOrder',
         referenceId: transfer.workOrder.id,
       },
-      ...(approved
+      ...(approved && transfer.toEmployee
         ? [
             {
               userId: transfer.toEmployee.user.id,

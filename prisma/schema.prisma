@@ -71,6 +71,12 @@ enum WorkAssignmentStatus {
   TRANSFERRED
 }
 
+enum OfficeTaskStatus {
+  STARTED
+  IN_PROGRESS
+  COMPLETED
+}
+
 enum WorkTransferStatus {
   PENDING
   APPROVED
@@ -108,6 +114,9 @@ enum LeaveType {
   CASUAL
   SICK
   ANNUAL
+  EMERGENCY
+  COMPENSATORY
+  HALF_DAY
   UNPAID
   OTHER
 }
@@ -239,6 +248,7 @@ model Company {
   services          Service[]
   serviceInvoices   ServiceInvoice[]
   products          Product[]
+  officeTasks       OfficeTask[]
 
   @@index([isActive])
 }
@@ -287,6 +297,8 @@ model User {
   invoiceHistoryActions      InvoiceApprovalHistory[]
   createdInvoiceAdjustments  InvoiceAdjustment[]      @relation("AdjustmentCreatedBy")
   approvedInvoiceAdjustments InvoiceAdjustment[]      @relation("AdjustmentApprovedBy")
+  officeTasksAssigned OfficeTask[] @relation("OfficeTaskAssignee")
+  officeTasksCreated OfficeTask[] @relation("OfficeTaskCreator")
 
   @@index([role])
   @@index([companyId, role])
@@ -829,11 +841,33 @@ model WorkAssignment {
   @@index([status])
 }
 
+model OfficeTask {
+  id          String          @id @default(uuid()) @db.Uuid
+  companyId   String          @db.Uuid
+  title       String          @db.VarChar(180)
+  description String?         @db.Text
+  assigneeId  String          @db.Uuid
+  createdById String          @db.Uuid
+  dueDate     DateTime?
+  status      OfficeTaskStatus @default(STARTED)
+  startedAt   DateTime        @default(now())
+  completedAt DateTime?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  assignee  User    @relation("OfficeTaskAssignee", fields: [assigneeId], references: [id], onDelete: Restrict)
+  createdBy User    @relation("OfficeTaskCreator", fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([companyId, status, dueDate])
+  @@index([assigneeId, status])
+}
+
 model WorkTransfer {
   id             String             @id @default(uuid()) @db.Uuid
   workOrderId    String             @db.Uuid
   fromEmployeeId String             @db.Uuid
-  toEmployeeId   String             @db.Uuid
+  toEmployeeId   String?            @db.Uuid
   requestedById  String             @db.Uuid
   approvedById   String?            @db.Uuid
   reason         String
@@ -846,7 +880,7 @@ model WorkTransfer {
 
   workOrder    WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
   fromEmployee Employee  @relation("TransferFromEmployee", fields: [fromEmployeeId], references: [id], onDelete: Cascade)
-  toEmployee   Employee  @relation("TransferToEmployee", fields: [toEmployeeId], references: [id], onDelete: Cascade)
+  toEmployee   Employee? @relation("TransferToEmployee", fields: [toEmployeeId], references: [id], onDelete: SetNull)
   requestedBy  User      @relation("TransferRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
   approvedBy   User?     @relation("TransferApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
 

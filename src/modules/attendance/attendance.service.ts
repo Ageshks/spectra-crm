@@ -18,7 +18,7 @@ import {
 } from '../../common/utils/pagination.util';
 import { PrismaService } from '../../database/prisma.service';
 import { WorkingCalendarService } from '../working-calendar/working-calendar.service';
-import { CheckInDto, CheckOutDto, ListAttendanceDto } from './dto/attendance.dto';
+import { CheckInDto, CheckOutDto, ListAttendanceDto, RegularizeAttendanceDto } from './dto/attendance.dto';
 
 export const attendanceInclude = {
   employee: {
@@ -184,6 +184,43 @@ export class AttendanceService {
         ? { employeeId_date: { employeeId: staff.employeeId, date: today } }
         : { managerId_date: { managerId: staff.managerId, date: today } },
       include: attendanceInclude,
+    });
+    return attendanceResponse(record);
+  }
+
+  async regularize(dto: RegularizeAttendanceDto, actor: AuthUser): Promise<unknown> {
+    if (!!dto.employeeId === !!dto.managerId) {
+      throw new BadRequestException('Provide exactly one employeeId or managerId');
+    }
+    const owner = dto.employeeId
+      ? { employeeId: dto.employeeId }
+      : { managerId: dto.managerId! };
+    const staffCompany = dto.employeeId
+      ? await this.prisma.employee.findUnique({ where: { id: dto.employeeId }, select: { companyId: true } })
+      : await this.prisma.manager.findUnique({ where: { id: dto.managerId! }, select: { companyId: true } });
+    if (!staffCompany) throw new NotFoundException('Staff profile not found');
+    if (actor.role !== Role.SUPER_ADMIN && staffCompany.companyId !== actor.companyId) {
+      throw new ForbiddenException('Staff member is outside your company');
+    }
+
+    const date = new Date(`${dto.date.slice(0, 10)}T00:00:00.000Z`);
+    const existing = await this.prisma.attendance.findUnique({
+      where: dto.employeeId
+        ? { employeeId_date: { employeeId: dto.employeeId, date } }
+        : { managerId_date: { managerId: dto.managerId!, date } },
+    });
+    const record = existing
+      ? await this.prisma.attendance.update({
+          where: { id: existing.id }, data: { status: dto.status }, include: attendanceInclude,
+        })
+      : await this.prisma.attendance.create({
+          data: { ...owner, date, status: dto.status }, include: attendanceInclude,
+        });
+    await this.audit.log({
+      action: 'REGULARIZE_ATTENDANCE', module: 'attendance',
+      entity: 'Attendance', entityId: record.id, userId: actor.id,
+      oldValues: existing ? { status: existing.status } as Prisma.InputJsonValue : undefined,
+      newValues: { status: dto.status, date: dto.date } as Prisma.InputJsonValue,
     });
     return attendanceResponse(record);
   }
