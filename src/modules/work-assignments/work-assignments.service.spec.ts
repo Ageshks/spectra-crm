@@ -1,5 +1,11 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
-import { Prisma, Role, WorkAssignmentStatus, WorkOrderStatus } from '@prisma/client';
+import {
+  NotificationType,
+  Prisma,
+  Role,
+  WorkAssignmentStatus,
+  WorkOrderStatus,
+} from '@prisma/client';
 import { WorkAssignmentsService } from './work-assignments.service';
 
 describe('WorkAssignmentsService mobile contracts', () => {
@@ -57,6 +63,72 @@ describe('WorkAssignmentsService mobile contracts', () => {
       ),
     };
   };
+
+  it('notifies each employee when an admin assigns a work order', async () => {
+    const employee = {
+      id: 'employee-2',
+      companyId: actor.companyId,
+      user: { id: 'staff-user-2', isActive: true },
+    };
+    const workOrder = {
+      id: 'work-order-1',
+      companyId: actor.companyId,
+      status: WorkOrderStatus.ASSIGNED,
+      workOrderNumber: 'WO-42',
+    };
+    const createdAssignment = {
+      id: 'assignment-2',
+      estimatedServiceAmount: new Prisma.Decimal(100),
+      estimatedTravelAllowance: new Prisma.Decimal(10),
+      estimatedOtherExpenses: new Prisma.Decimal(5),
+    };
+    const transactionClient = {
+      workOrder: { update: jest.fn() },
+      workAssignment: {
+        create: jest.fn().mockResolvedValue(createdAssignment),
+      },
+    };
+    const prisma = {
+      workOrder: {
+        findUnique: jest.fn().mockResolvedValue(workOrder),
+      },
+      employee: {
+        findMany: jest.fn().mockResolvedValue([employee]),
+      },
+      workAssignment: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      $transaction: jest.fn(
+        (callback: (tx: typeof transactionClient) => Promise<unknown>) =>
+          callback(transactionClient),
+      ),
+    };
+    const audit = { log: jest.fn().mockResolvedValue(undefined) };
+    const notifications = { notifyMany: jest.fn().mockResolvedValue(undefined) };
+    const service = new WorkAssignmentsService(
+      prisma as never,
+      audit as never,
+      notifications as never,
+      {} as never,
+      {} as never,
+    );
+
+    await service.assign(
+      { workOrderId: workOrder.id, employeeIds: [employee.id] },
+      { ...actor, role: Role.MANAGER },
+    );
+
+    expect(notifications.notifyMany).toHaveBeenCalledWith([
+      {
+        userId: employee.user.id,
+        title: 'New work assigned',
+        message: 'You have been assigned to work order WO-42',
+        type: NotificationType.WORK_ASSIGNED,
+        referenceType: 'workOrder',
+        referenceId: workOrder.id,
+      },
+    ]);
+  });
 
   it('lists the assignment database id separately from workOrderId', async () => {
     const { prisma, service } = setup();
