@@ -25,6 +25,7 @@ import {
 } from './dto/customers.dto';
 
 const customerInclude = {
+  company: { select: { slug: true } },
   user: {
     select: {
       id: true, firstName: true, lastName: true, email: true, phone: true,
