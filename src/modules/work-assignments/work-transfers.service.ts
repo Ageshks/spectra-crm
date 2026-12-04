@@ -71,6 +71,85 @@ export class WorkTransfersService {
     }
   }
 
+  async listReassignmentTargets(workOrderId: string, actor: AuthUser): Promise<unknown[]> {
+    const workOrder = await this.prisma.workOrder.findUnique({
+      where: { id: workOrderId },
+      select: { id: true, companyId: true, status: true },
+    });
+    if (!workOrder) throw new NotFoundException('Work order not found');
+    if (actor.role !== Role.SUPER_ADMIN && workOrder.companyId !== actor.companyId) {
+      throw new ForbiddenException('Work order is outside your company');
+    }
+    if (
+      workOrder.status === WorkOrderStatus.COMPLETED ||
+      workOrder.status === WorkOrderStatus.APPROVED ||
+      workOrder.status === WorkOrderStatus.CANCELLED
+    ) {
+      throw new BadRequestException(`Cannot transfer a ${workOrder.status} work order`);
+    }
+
+    const employees = await this.prisma.employee.findMany({
+      where: {
+        companyId: workOrder.companyId,
+        user: { isActive: true },
+        designationRecord: {
+          is: { isActive: true, canUseFieldApp: true },
+        },
+      },
+      select: {
+        id: true,
+        employeeNo: true,
+        designation: true,
+        designationRecord: { select: { name: true } },
+        user: { select: { firstName: true, lastName: true } },
+      },
+      orderBy: [{ user: { firstName: 'asc' } }, { user: { lastName: 'asc' } }],
+    });
+    if (employees.length === 0) return [];
+
+    const activeAssignments = await this.prisma.workAssignment.groupBy({
+      by: ['employeeId'],
+      where: {
+        employeeId: { in: employees.map((employee) => employee.id) },
+        status: {
+          in: [
+            WorkAssignmentStatus.ASSIGNED,
+            WorkAssignmentStatus.ACCEPTED,
+            WorkAssignmentStatus.IN_PROGRESS,
+          ],
+        },
+        workOrder: {
+          status: {
+            in: [
+              WorkOrderStatus.ASSIGNED,
+              WorkOrderStatus.ACCEPTED,
+              WorkOrderStatus.IN_PROGRESS,
+              WorkOrderStatus.ON_HOLD,
+              WorkOrderStatus.CORRECTION_REQUIRED,
+            ],
+          },
+        },
+      },
+      _count: { _all: true },
+    });
+    const busyEmployeeIds = new Set(activeAssignments.map((row) => row.employeeId));
+
+    return employees
+      .filter((employee) => !busyEmployeeIds.has(employee.id))
+      .map((employee) => ({
+        id: employee.id,
+        employeeId: employee.id,
+        employeeNo: employee.employeeNo,
+        firstName: employee.user.firstName,
+        lastName: employee.user.lastName,
+        fullName: `${employee.user.firstName} ${employee.user.lastName}`.trim(),
+        designation: employee.designationRecord?.name ?? employee.designation,
+        isActive: true,
+        isAvailable: true,
+        isEligible: true,
+      }));
+  }
+
   /**
    * An employee requests a transfer of an assigned job. Employees can never
    * reject work directly — they can only ask a manager to move it.

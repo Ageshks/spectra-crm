@@ -36,6 +36,65 @@ describe('WorkTransfersService employee request contract', () => {
     expect(dto.toEmployeeId).toBe('00000000-0000-4000-8000-000000000002');
   });
 
+  it('lists only available eligible technicians in the work order company', async () => {
+    const prisma = {
+      workOrder: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'work-order-1',
+          companyId: 'company-1',
+          status: WorkOrderStatus.ASSIGNED,
+        }),
+      },
+      employee: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'available-employee',
+            employeeNo: 'TECH-1',
+            designationRecord: { name: 'Field Technician' },
+            user: { firstName: 'Ava', lastName: 'Available' },
+          },
+          {
+            id: 'busy-employee',
+            employeeNo: 'TECH-2',
+            designationRecord: { name: 'Field Technician' },
+            user: { firstName: 'Ben', lastName: 'Busy' },
+          },
+        ]),
+      },
+      workAssignment: {
+        groupBy: jest.fn().mockResolvedValue([
+          { employeeId: 'busy-employee', _count: { _all: 1 } },
+        ]),
+      },
+    };
+    const service = new WorkTransfersService(
+      prisma as never,
+      {} as never,
+      {} as never,
+    );
+
+    const targets = await service.listReassignmentTargets('work-order-1', {
+      id: 'admin-user',
+      email: 'admin@example.test',
+      role: Role.ADMIN,
+      isActive: true,
+      companyId: 'company-1',
+    });
+
+    expect(targets).toEqual([
+      expect.objectContaining({
+        id: 'available-employee',
+        fullName: 'Ava Available',
+        isAvailable: true,
+      }),
+    ]);
+    expect(prisma.employee.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ companyId: 'company-1' }),
+      }),
+    );
+  });
+
   it('creates a manager-pending transfer without requiring a typed reason', async () => {
     const transfer = {
       id: 'transfer-1',

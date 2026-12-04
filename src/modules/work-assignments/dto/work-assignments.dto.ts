@@ -135,6 +135,11 @@ export class ManagerReassignDto {
   note?: string;
 }
 
+export class ReassignmentTargetsQueryDto {
+  @IsUUID()
+  workOrderId!: string;
+}
+
 export class TransferDecisionDto {
   @IsIn(['APPROVED', 'REJECTED'] as WorkTransferStatus[])
   decision!: WorkTransferStatus;

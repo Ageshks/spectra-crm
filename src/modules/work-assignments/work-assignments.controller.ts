@@ -14,6 +14,7 @@ import {
   ListAssignmentsDto,
   ListTransfersDto,
   ManagerReassignDto,
+  ReassignmentTargetsQueryDto,
   TransferDecisionDto,
 } from './dto/work-assignments.dto';
 
@@ -114,6 +115,17 @@ export class WorkTransfersController {
   @ResponseMessage('Work transferred to another employee')
   reassign(@CurrentUser() user: AuthUser, @Body() dto: ManagerReassignDto) {
     return this.transfers.reassign(dto, user);
+  }
+
+  @Get('reassignment-targets')
+  @Roles(Role.MANAGER, Role.ADMIN, Role.SUPER_ADMIN)
+  @ApiOperation({ summary: 'List available eligible technicians for a work reassignment' })
+  @ResponseMessage('Available reassignment targets retrieved')
+  reassignmentTargets(
+    @CurrentUser() user: AuthUser,
+    @Query() query: ReassignmentTargetsQueryDto,
+  ) {
+    return this.transfers.listReassignmentTargets(query.workOrderId, user);
   }
 
   @Get()
