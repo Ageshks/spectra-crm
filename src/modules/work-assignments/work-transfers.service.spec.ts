@@ -95,6 +95,95 @@ describe('WorkTransfersService employee request contract', () => {
     );
   });
 
+  it('allows a manager to reassign a work order before the current technician accepts it', async () => {
+    const tx = {
+      workTransfer: {
+        create: jest.fn().mockResolvedValue({ id: 'transfer-1' }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'transfer-1' }),
+      },
+      workAssignment: {
+        update: jest.fn().mockResolvedValue(undefined),
+      },
+    };
+    const prisma = {
+      workOrder: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'work-order-1',
+          workOrderNumber: 'WO-1',
+          status: WorkOrderStatus.ASSIGNED,
+          managerId: 'manager-1',
+          companyId: 'company-1',
+        }),
+      },
+      workAssignment: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'assignment-1',
+          workOrderId: 'work-order-1',
+          employeeId: 'source-employee',
+          status: WorkAssignmentStatus.ASSIGNED,
+        }),
+        count: jest.fn().mockResolvedValue(0),
+        findUnique: jest.fn().mockResolvedValue(null),
+      },
+      employee: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValueOnce({
+            id: 'target-employee',
+            companyId: 'company-1',
+            user: { id: 'target-user', isActive: true },
+            designationRecord: { isActive: true, canUseFieldApp: true },
+          })
+          .mockResolvedValueOnce({
+            id: 'source-employee',
+            user: { id: 'source-user' },
+          }),
+      },
+      $transaction: jest.fn((callback: (client: typeof tx) => Promise<unknown>) =>
+        callback(tx),
+      ),
+    };
+    const service = new WorkTransfersService(
+      prisma as never,
+      { log: jest.fn().mockResolvedValue(undefined) } as never,
+      { notifyMany: jest.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    await service.reassign(
+      {
+        workOrderId: 'work-order-1',
+        fromEmployeeId: 'source-employee',
+        toEmployeeId: 'target-employee',
+        reason: 'Technician cannot take the job',
+      },
+      {
+        id: 'manager-user',
+        email: 'manager@example.test',
+        role: Role.MANAGER,
+        isActive: true,
+        companyId: 'company-1',
+      },
+    );
+
+    expect(prisma.workAssignment.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          employeeId: 'source-employee',
+          status: { in: expect.arrayContaining([WorkAssignmentStatus.ASSIGNED]) },
+        }),
+      }),
+    );
+    expect(tx.workAssignment.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          employeeId: 'target-employee',
+          status: WorkAssignmentStatus.ASSIGNED,
+          acceptedAt: null,
+        }),
+      }),
+    );
+  });
+
   it('creates a manager-pending transfer without requiring a typed reason', async () => {
     const transfer = {
       id: 'transfer-1',

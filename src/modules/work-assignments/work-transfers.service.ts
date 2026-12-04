@@ -403,6 +403,14 @@ export class WorkTransfersService {
       return rejected;
     }
 
+    if (
+      transfer.workOrder.status === WorkOrderStatus.COMPLETED ||
+      transfer.workOrder.status === WorkOrderStatus.APPROVED ||
+      transfer.workOrder.status === WorkOrderStatus.CANCELLED
+    ) {
+      throw new BadRequestException(`Cannot transfer a ${transfer.workOrder.status} work order`);
+    }
+
     const targetEmployeeId = dto.toEmployeeId ?? transfer.toEmployeeId;
     if (!targetEmployeeId) {
       throw new BadRequestException('Choose an eligible staff member before approving this request');
@@ -424,7 +432,17 @@ export class WorkTransfersService {
 
     // Approve: move the assignment to the target employee atomically.
     const assignment = await this.prisma.workAssignment.findFirst({
-      where: { workOrderId: transfer.workOrderId, employeeId: transfer.fromEmployeeId },
+      where: {
+        workOrderId: transfer.workOrderId,
+        employeeId: transfer.fromEmployeeId,
+        status: {
+          in: [
+            WorkAssignmentStatus.ASSIGNED,
+            WorkAssignmentStatus.ACCEPTED,
+            WorkAssignmentStatus.IN_PROGRESS,
+          ],
+        },
+      },
     });
     if (!assignment) {
       throw new BadRequestException('Original assignment no longer exists');
