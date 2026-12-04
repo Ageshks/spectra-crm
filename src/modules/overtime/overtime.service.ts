@@ -46,6 +46,7 @@ const overtimeInclude = {
 } satisfies Prisma.OvertimeInclude;
 
 const STANDARD_SHIFT_MINUTES = 8 * 60;
+const AUTO_CHECKOUT_MINUTES = STANDARD_SHIFT_MINUTES + 30;
 const OVERTIME_APPLICATION_WINDOW_MINUTES = 45;
 const OVERTIME_REMINDER_LEAD_MINUTES = 10;
 type OvertimeOwner = { employeeId: string; managerId?: never } | { managerId: string; employeeId?: never };
@@ -114,7 +115,10 @@ export class OvertimeService {
       throw new BadRequestException('Overtime requires an attendance check-in for that day');
     }
     const ongoingWork = await this.hasOngoingWork(owner);
-    const autoCheckedOut = !!record.checkOutTime && record.workingMinutes === STANDARD_SHIFT_MINUTES && ongoingWork;
+    const autoCheckedOut = !!record.checkOutTime &&
+      (record.workingMinutes === STANDARD_SHIFT_MINUTES ||
+        record.workingMinutes === AUTO_CHECKOUT_MINUTES) &&
+      ongoingWork;
     if (!ongoingWork) {
       throw new BadRequestException('You can request overtime during an active shift only while you have work in progress');
     }
@@ -195,7 +199,9 @@ export class OvertimeService {
         : Math.floor((now.getTime() - attendance.checkInTime.getTime()) / 60_000)
       : 0;
     const autoCheckedOut = !!attendance?.checkOutTime &&
-      attendance.workingMinutes === STANDARD_SHIFT_MINUTES && ongoingWork;
+      (attendance.workingMinutes === STANDARD_SHIFT_MINUTES ||
+        attendance.workingMinutes === AUTO_CHECKOUT_MINUTES) &&
+      ongoingWork;
     return {
       employeeId: owner.employeeId ?? null,
       managerId: owner.managerId ?? null,
@@ -294,10 +300,10 @@ export class OvertimeService {
     }
   }
 
-  /** Automatically check out employees after their standard shift and notify them once. */
-  @Cron('* * * * *', { name: 'attendance-eight-hour-auto-checkout', timeZone: 'Asia/Kolkata' })
+  /** Automatically check out employees 30 minutes after their standard shift. */
+  @Cron('* * * * *', { name: 'attendance-eight-hour-thirty-minute-auto-checkout', timeZone: 'Asia/Kolkata' })
   async autoCheckoutAfterStandardShift(): Promise<void> {
-    const threshold = new Date(Date.now() - STANDARD_SHIFT_MINUTES * 60_000);
+    const threshold = new Date(Date.now() - AUTO_CHECKOUT_MINUTES * 60_000);
     const attendances = await this.prisma.attendance.findMany({
       where: {
         OR: [{ employeeId: { not: null } }, { managerId: { not: null } }],
@@ -331,10 +337,10 @@ export class OvertimeService {
     for (const attendance of attendances) {
       const userId = attendance.employee?.userId ?? attendance.manager?.userId;
       if (!userId || !attendance.checkInTime) continue;
-      const checkOutTime = new Date(attendance.checkInTime!.getTime() + STANDARD_SHIFT_MINUTES * 60_000);
+      const checkOutTime = new Date(attendance.checkInTime.getTime() + AUTO_CHECKOUT_MINUTES * 60_000);
       const updated = await this.prisma.attendance.updateMany({
         where: { id: attendance.id, checkOutTime: null },
-        data: { checkOutTime, workingMinutes: STANDARD_SHIFT_MINUTES },
+        data: { checkOutTime, workingMinutes: AUTO_CHECKOUT_MINUTES },
       });
       if (updated.count === 0) continue;
       const hasOngoingWork = attendance.employee
@@ -344,8 +350,8 @@ export class OvertimeService {
         userId,
         title: 'Attendance automatically checked out',
         message: hasOngoingWork
-          ? 'Your attendance was checked out after 8 hours. Work is still in progress; request overtime approval from your work profile.'
-          : 'Your attendance was checked out automatically after 8 hours.',
+          ? 'Your attendance was checked out after 8 hours 30 minutes. Work is still in progress; request overtime approval from your work profile.'
+          : 'Your attendance was checked out automatically after 8 hours 30 minutes.',
         type: NotificationType.ATTENDANCE_AUTO_CHECKOUT,
         referenceType: hasOngoingWork ? 'overtime_reminder' : 'attendance',
         referenceId: attendance.id,

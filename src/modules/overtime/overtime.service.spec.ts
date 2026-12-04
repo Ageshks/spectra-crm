@@ -76,7 +76,7 @@ describe('OvertimeService shift length', () => {
     }
   });
 
-  it('allows a manager with in-progress managed work to request overtime', async () => {
+  it('allows a manager with in-progress work to apply after auto-checkout', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-11-12T08:30:00.000Z'));
     const record = {
@@ -98,12 +98,15 @@ describe('OvertimeService shift length', () => {
     };
 
     try {
-      await service.request({ date: '2026-11-12' }, actor);
+      await service.request({
+        date: '2026-11-12',
+        requestedMinutes: 45,
+      }, actor);
       expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({
           managerId: 'manager-1',
           attendanceId: 'manager-attendance-1',
-          durationMinutes: 30,
+          durationMinutes: 45,
           breakMinutes: 60,
         }),
       }));
@@ -112,7 +115,7 @@ describe('OvertimeService shift length', () => {
     }
   });
 
-  it('automatically checks out at 480 minutes', async () => {
+  it('automatically checks out at 510 minutes', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-11-12T12:00:00.000Z'));
     const checkInTime = new Date('2026-11-12T02:00:00.000Z');
@@ -128,15 +131,15 @@ describe('OvertimeService shift length', () => {
       await service.autoCheckoutAfterStandardShift();
       expect(prisma.attendance.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: expect.objectContaining({
-          checkInTime: { lte: new Date('2026-11-12T04:00:00.000Z') },
+          checkInTime: { lte: new Date('2026-11-12T03:30:00.000Z') },
         }),
       }));
       expect(prisma.attendance.updateMany).toHaveBeenCalledWith({
         where: { id: 'attendance-1', checkOutTime: null },
-        data: { checkOutTime: new Date('2026-11-12T10:00:00.000Z'), workingMinutes: 480 },
+        data: { checkOutTime: new Date('2026-11-12T10:30:00.000Z'), workingMinutes: 510 },
       });
       expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
-        message: 'Your attendance was checked out automatically after 8 hours.',
+        message: 'Your attendance was checked out automatically after 8 hours 30 minutes.',
       }));
     } finally {
       jest.useRealTimers();
