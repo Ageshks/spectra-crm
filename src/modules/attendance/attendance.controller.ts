@@ -6,7 +6,7 @@ import { ResponseMessage } from '../../common/decorators/response-message.decora
 import { Roles } from '../../common/decorators/roles.decorator';
 import { AuthUser } from '../../common/types/auth.types';
 import { AttendanceService } from './attendance.service';
-import { CheckInDto, CheckOutDto, ListAttendanceDto, RegularizeAttendanceDto } from './dto/attendance.dto';
+import { CheckInDto, CheckOutDto, ListAttendanceDto, MonthlyReportDto, RegularizeAttendanceDto } from './dto/attendance.dto';
 
 @ApiTags('attendance')
 @ApiBearerAuth()
@@ -38,6 +38,22 @@ export class AttendanceController {
   @ResponseMessage('Attendance retrieved')
   today(@CurrentUser() user: AuthUser) {
     return this.attendance.today(user);
+  }
+
+  @Get('check-in-window')
+  @Roles(Role.EMPLOYEE, Role.MANAGER, Role.ADMIN, Role.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Whether check-in is open now (09:00–09:30, 13:30–14:15)' })
+  @ResponseMessage('Check-in window retrieved')
+  checkInWindow() {
+    return this.attendance.checkInWindow();
+  }
+
+  @Get('monthly-report')
+  @Roles(Role.EMPLOYEE, Role.MANAGER, Role.ADMIN, Role.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Monthly attendance with approved overtime applied to shortfalls' })
+  @ResponseMessage('Monthly report retrieved')
+  monthlyReport(@CurrentUser() user: AuthUser, @Query() query: MonthlyReportDto) {
+    return this.attendance.monthlyReport(query, user);
   }
 
   @Get()

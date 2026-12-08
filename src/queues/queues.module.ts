@@ -56,15 +56,17 @@ export class QueueService implements OnModuleDestroy {
     type?: string;
     referenceId?: string;
     referenceType?: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     try {
       await this.notifications.add(JOB_NAMES.SEND_PUSH, payload);
+      return true;
     } catch (error) {
       // The in-app notification row is already persisted; never fail the
       // business request because push delivery is unavailable.
       this.logger.warn(
         `enqueuePush failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+      return false;
     }
   }
 

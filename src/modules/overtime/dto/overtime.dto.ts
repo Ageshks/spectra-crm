@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsDateString, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsDateString, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { OvertimeStatus } from '@prisma/client';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
 
@@ -22,7 +22,17 @@ export class CreateOvertimeDto {
   @MaxLength(1000)
   reason?: string;
 
-  /** Required when attendance was automatically closed at the 8-hour-30-minute mark. */
+  /** Overtime start, HH:mm in local time; must be 17:30 or later. */
+  @IsOptional()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'startTime must be HH:mm' })
+  startTime?: string;
+
+  /** Overtime end, HH:mm in local time; after startTime and before midnight. */
+  @IsOptional()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'endTime must be HH:mm' })
+  endTime?: string;
+
+  /** Legacy app versions: minutes of overtime starting at 17:30. */
   @IsOptional()
   @Type(() => Number)
   @IsInt()

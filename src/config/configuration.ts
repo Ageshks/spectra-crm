@@ -35,6 +35,12 @@ export interface AppConfig {
     clientEmail?: string;
     privateKey?: string;
   };
+  /** Browser Web Push (VAPID). Generate with `npx web-push generate-vapid-keys`. */
+  webPush: {
+    publicKey?: string;
+    privateKey?: string;
+    subject: string;
+  };
   cloudinary: {
     cloudName?: string;
     apiKey?: string;
@@ -85,6 +91,9 @@ const envSchema = Joi.object({
   FIREBASE_PROJECT_ID: Joi.string().allow('').optional(),
   FIREBASE_CLIENT_EMAIL: Joi.string().allow('').optional(),
   FIREBASE_PRIVATE_KEY: Joi.string().allow('').optional(),
+  VAPID_PUBLIC_KEY: Joi.string().allow('').optional(),
+  VAPID_PRIVATE_KEY: Joi.string().allow('').optional(),
+  VAPID_SUBJECT: Joi.string().allow('').optional(),
   CLOUDINARY_CLOUD_NAME: Joi.string().allow('').optional(),
   CLOUDINARY_API_KEY: Joi.string().allow('').optional(),
   CLOUDINARY_API_SECRET: Joi.string().allow('').optional(),
@@ -181,6 +190,11 @@ export const configuration = (): AppConfig => {
       projectId: value.FIREBASE_PROJECT_ID || undefined,
       clientEmail: value.FIREBASE_CLIENT_EMAIL || undefined,
       privateKey: normalisePrivateKey(value.FIREBASE_PRIVATE_KEY),
+    },
+    webPush: {
+      publicKey: value.VAPID_PUBLIC_KEY || undefined,
+      privateKey: value.VAPID_PRIVATE_KEY || undefined,
+      subject: value.VAPID_SUBJECT || 'mailto:admin@specterra.in',
     },
     cloudinary: {
       cloudName: value.CLOUDINARY_CLOUD_NAME || undefined,

@@ -1,0 +1,123 @@
+/**
+ * Attendance timing policy (application timezone, default Asia/Kolkata).
+ *
+ * * Check-in is only accepted inside the check-in windows:
+ *   09:00–09:30 (morning) and 13:30–14:15 (afternoon).
+ * * Regular working time is 09:00–17:30; open attendance is checked out
+ *   automatically at 17:30.
+ * * The daily requirement is 8 h 30 min. Approved overtime first covers any
+ *   shortfall of that day; only the remainder counts as overtime.
+ */
+import { minutesOfDayInTz, minutesToTime, startOfDayInTz } from '../../common/utils/date.util';
+
+export interface CheckInWindow {
+  label: 'morning' | 'afternoon';
+  /** Minutes since local midnight, inclusive. */
+  start: number;
+  /** Minutes since local midnight, inclusive. */
+  end: number;
+}
+
+export const CHECK_IN_WINDOWS: readonly CheckInWindow[] = [
+  { label: 'morning', start: 9 * 60, end: 9 * 60 + 30 },
+  { label: 'afternoon', start: 13 * 60 + 30, end: 14 * 60 + 15 },
+];
+
+export const WORKDAY_START_MINUTES = 9 * 60;
+export const WORKDAY_END_MINUTES = 17 * 60 + 30;
+export const REQUIRED_DAILY_MINUTES = WORKDAY_END_MINUTES - WORKDAY_START_MINUTES; // 510
+
+export const windowLabel = (window: CheckInWindow): string =>
+  `${formatClock(window.start)}–${formatClock(window.end)}`;
+
+/** 12-hour clock label, e.g. 1:30 PM. */
+export const formatClock = (minutes: number): string => {
+  const hours24 = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  const suffix = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 === 0 ? 12 : hours24 % 12;
+  return `${hours12}:${String(mins).padStart(2, '0')} ${suffix}`;
+};
+
+export const CHECK_IN_WINDOWS_TEXT = CHECK_IN_WINDOWS.map(windowLabel).join(' and ');
+
+/** The window `now` falls in, or null when check-in is closed. */
+export const activeCheckInWindow = (now: Date = new Date()): CheckInWindow | null => {
+  const minute = minutesOfDayInTz(now);
+  return CHECK_IN_WINDOWS.find((window) => minute >= window.start && minute <= window.end) ?? null;
+};
+
+/** The instant at which `minutes` past local midnight falls on the day of `day`. */
+export const atLocalMinutes = (day: Date, minutes: number): Date =>
+  new Date(startOfDayInTz(day).getTime() + minutes * 60_000);
+
+/** End of regular working time (17:30) on the day of `day`. */
+export const workdayEndOn = (day: Date): Date => atLocalMinutes(day, WORKDAY_END_MINUTES);
+
+export const checkInStatus = (now: Date = new Date()) => {
+  const minute = minutesOfDayInTz(now);
+  const active = activeCheckInWindow(now);
+  const next = CHECK_IN_WINDOWS.find((window) => window.start > minute) ?? null;
+  return {
+    open: !!active,
+    window: active?.label ?? null,
+    closesAt: active ? atLocalMinutes(now, active.end + 1) : null,
+    nextOpensAt: next ? atLocalMinutes(now, next.start) : null,
+    windows: CHECK_IN_WINDOWS.map((window) => ({
+      label: window.label,
+      start: minutesToTime(window.start),
+      end: minutesToTime(window.end),
+    })),
+    workdayStart: minutesToTime(WORKDAY_START_MINUTES),
+    workdayEnd: minutesToTime(WORKDAY_END_MINUTES),
+    requiredDailyMinutes: REQUIRED_DAILY_MINUTES,
+    serverTime: now,
+  };
+};
+
+export interface DailyCredit {
+  /** Minutes worked inside regular time (check-in → check-out, capped at 17:30). */
+  regularMinutes: number;
+  /** Approved overtime minutes for the day. */
+  approvedOvertimeMinutes: number;
+  /** 510 − regular, never negative. */
+  shortfallMinutes: number;
+  /** Portion of approved overtime used to cover the shortfall. */
+  overtimeUsedForShortfall: number;
+  /** Shortfall still uncovered after applying approved overtime. */
+  remainingShortfallMinutes: number;
+  /** Approved overtime beyond the daily requirement — the real overtime. */
+  netOvertimeMinutes: number;
+  /** regular + approved overtime. */
+  creditedMinutes: number;
+}
+
+/**
+ * Applies the "overtime fills the daily requirement first" rule.
+ * Pass the already-approved overtime only.
+ */
+export const computeDailyCredit = (
+  regularMinutes: number,
+  approvedOvertimeMinutes: number,
+): DailyCredit => {
+  const regular = Math.max(0, Math.min(regularMinutes, REQUIRED_DAILY_MINUTES));
+  const approved = Math.max(0, approvedOvertimeMinutes);
+  const shortfall = REQUIRED_DAILY_MINUTES - regular;
+  const used = Math.min(approved, shortfall);
+  return {
+    regularMinutes: regular,
+    approvedOvertimeMinutes: approved,
+    shortfallMinutes: shortfall,
+    overtimeUsedForShortfall: used,
+    remainingShortfallMinutes: shortfall - used,
+    netOvertimeMinutes: approved - used,
+    creditedMinutes: regular + approved,
+  };
+};
+
+/** Regular minutes between check-in and check-out, clipped to 09:00–17:30. */
+export const regularMinutesBetween = (checkIn: Date, checkOut: Date): number => {
+  const start = Math.max(checkIn.getTime(), atLocalMinutes(checkIn, WORKDAY_START_MINUTES).getTime());
+  const end = Math.min(checkOut.getTime(), workdayEndOn(checkIn).getTime());
+  return Math.max(0, Math.floor((end - start) / 60_000));
+};

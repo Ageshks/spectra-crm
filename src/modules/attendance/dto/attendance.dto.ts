@@ -7,6 +7,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
 } from 'class-validator';
 import { AttendanceStatus } from '@prisma/client';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
@@ -61,4 +62,18 @@ export class ListAttendanceDto extends PaginationDto {
   @IsOptional()
   @IsIn(Object.values(AttendanceStatus))
   status?: AttendanceStatus;
+}
+
+export class MonthlyReportDto {
+  /** Calendar month, YYYY-MM. */
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: 'month must be YYYY-MM' })
+  month!: string;
+
+  @IsOptional()
+  @IsUUID()
+  employeeId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  managerId?: string;
 }

@@ -46,13 +46,18 @@ describe('WorkAssignmentsService mobile contracts', () => {
       },
     };
     const audit = { log: jest.fn().mockResolvedValue(undefined) };
-    const notifications = { notifyMany: jest.fn().mockResolvedValue(undefined) };
+    const notifications = {
+      notify: jest.fn().mockResolvedValue('n-1'),
+      notifyMany: jest.fn().mockResolvedValue(undefined),
+      notifyCompanyRoles: jest.fn().mockResolvedValue(undefined),
+    };
     const bookings = { syncStatus: jest.fn().mockResolvedValue(undefined) };
     const statusService = { apply: jest.fn().mockResolvedValue(undefined) };
     prisma.$transaction.mockImplementation((queries: Promise<unknown>[]) => Promise.all(queries));
     return {
       prisma,
       audit,
+      notifications,
       statusService,
       service: new WorkAssignmentsService(
         prisma as never,
@@ -156,8 +161,31 @@ describe('WorkAssignmentsService mobile contracts', () => {
     );
   });
 
+  it('tells the work order manager when work is accepted', async () => {
+    const { prisma, service, notifications } = setup();
+    const assignment = makeAssignment({
+      workOrder: {
+        ...makeAssignment().workOrder,
+        manager: { id: 'manager-1', user: { id: 'manager-user-1', firstName: 'M', lastName: 'G' } },
+      },
+    });
+    prisma.workAssignment.findUnique.mockResolvedValueOnce(assignment);
+    prisma.workAssignment.updateMany.mockResolvedValue({ count: 1 });
+    prisma.workAssignment.findUniqueOrThrow.mockResolvedValue(assignment);
+
+    await service.accept('assignment-1', actor);
+
+    expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 'manager-user-1',
+      type: 'WORK_STATUS_UPDATED',
+      referenceType: 'workOrder',
+      referenceId: 'work-order-1',
+    }));
+    expect(notifications.notifyCompanyRoles).not.toHaveBeenCalled();
+  });
+
   it('accepts a valid assignment by its database id', async () => {
-    const { prisma, service, statusService } = setup();
+    const { prisma, service, statusService, notifications } = setup();
     const assignment = makeAssignment();
     const updated = makeAssignment({ status: WorkAssignmentStatus.ACCEPTED });
     prisma.workAssignment.findUnique.mockResolvedValueOnce(assignment);
@@ -167,6 +195,12 @@ describe('WorkAssignmentsService mobile contracts', () => {
     const response = await service.accept('assignment-1', actor);
 
     expect(response).toBe(updated);
+    // No manager on the work order: the company admins hear about it.
+    expect(notifications.notifyCompanyRoles).toHaveBeenCalledWith(
+      actor.companyId,
+      ['ADMIN'],
+      expect.objectContaining({ title: 'Work accepted', type: 'WORK_STATUS_UPDATED' }),
+    );
     expect(prisma.workAssignment.findUniqueOrThrow).toHaveBeenCalledWith({
       where: { id: 'assignment-1' },
       include: expect.objectContaining({

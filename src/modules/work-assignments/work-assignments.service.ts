@@ -260,6 +260,31 @@ export class WorkAssignmentsService {
     return assignment;
   }
 
+  /**
+   * Progress updates go to the work order's manager; when no manager is set,
+   * to the company admins so someone always hears about it.
+   */
+  private async notifyWorkSupervisors(
+    assignment: Prisma.WorkAssignmentGetPayload<{ include: typeof assignmentInclude }>,
+    title: string,
+    message: string,
+    type: NotificationType = NotificationType.WORK_STATUS_UPDATED,
+  ): Promise<void> {
+    const input = {
+      title,
+      message,
+      type,
+      referenceType: 'workOrder',
+      referenceId: assignment.workOrderId,
+    };
+    const managerUserId = assignment.workOrder.manager?.user.id;
+    if (managerUserId) {
+      await this.notifications.notify({ ...input, userId: managerUserId });
+      return;
+    }
+    await this.notifications.notifyCompanyRoles(assignment.workOrder.companyId, [Role.ADMIN], input);
+  }
+
   async accept(id: string, actor: AuthUser, dto: AssignmentActionDto = {}): Promise<unknown> {
     const assignment = await this.loadOwned(id, actor);
     if (assignment.status !== WorkAssignmentStatus.ASSIGNED) {
@@ -298,6 +323,13 @@ export class WorkAssignmentsService {
         note: dto.note ?? `Accepted by ${assignment.employee.user.firstName}`,
       });
     }
+
+    const employeeName = `${assignment.employee.user.firstName} ${assignment.employee.user.lastName}`.trim();
+    await this.notifyWorkSupervisors(
+      assignment,
+      'Work accepted',
+      `${employeeName} accepted work order ${assignment.workOrder.workOrderNumber}.`,
+    );
 
     await this.audit.log({
       action: 'ACCEPT_WORK',
@@ -343,6 +375,12 @@ export class WorkAssignmentsService {
         });
       }
     }
+
+    await this.notifyWorkSupervisors(
+      assignment,
+      'Work started',
+      `${`${assignment.employee.user.firstName} ${assignment.employee.user.lastName}`.trim()} started work on ${assignment.workOrder.workOrderNumber}.`,
+    );
 
     await this.audit.log({
       action: 'START_WORK',
@@ -406,16 +444,11 @@ export class WorkAssignmentsService {
           referenceId: assignment.workOrderId,
         });
       }
-      if (assignment.workOrder.manager) {
-        await this.notifications.notify({
-          userId: assignment.workOrder.manager.user.id,
-          title: 'Field work finished',
-          message: `Field work for ${assignment.workOrder.workOrderNumber} is finished; the service report must be reviewed before the booking is complete.`,
-          type: NotificationType.GENERAL,
-          referenceType: 'workOrder',
-          referenceId: assignment.workOrderId,
-        });
-      }
+      await this.notifyWorkSupervisors(
+        assignment,
+        'Field work finished',
+        `Field work for ${assignment.workOrder.workOrderNumber} is finished; the service report must be reviewed before the booking is complete.`,
+      );
     }
 
     await this.audit.log({

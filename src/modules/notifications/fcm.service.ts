@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DevicePlatform } from '@prisma/client';
+import * as webpush from 'web-push';
+import type { PushSubscription } from 'web-push';
 import { AppConfig } from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
 
@@ -15,6 +17,8 @@ export class FcmService {
   private app: import('firebase-admin/app').App | null = null;
   private initFailed = false;
   private readonly initialization: Promise<void>;
+  private readonly webPushKeys: AppConfig['webPush'];
+  private readonly webPushReady: boolean;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -32,6 +36,16 @@ export class FcmService {
     } else {
       this.initialization = Promise.resolve();
       this.logger.warn('Firebase is not configured — push delivery disabled');
+    }
+    this.webPushKeys =
+      config.get<AppConfig['webPush']>('webPush') ?? {
+        publicKey: config.get<string>('VAPID_PUBLIC_KEY') || undefined,
+        privateKey: config.get<string>('VAPID_PRIVATE_KEY') || undefined,
+        subject: config.get<string>('VAPID_SUBJECT') || 'mailto:admin@specterra.in',
+      };
+    this.webPushReady = !!(this.webPushKeys.publicKey && this.webPushKeys.privateKey);
+    if (!this.webPushReady) {
+      this.logger.warn('VAPID keys are not configured — browser push disabled');
     }
   }
 
@@ -59,17 +73,40 @@ export class FcmService {
     }
   }
 
+  /** VAPID public key browsers need to subscribe, or null when not configured. */
+  webPushPublicKey(): string | null {
+    return this.webPushReady ? this.webPushKeys.publicKey ?? null : null;
+  }
+
+  /**
+   * Delivers a push to every active device of the user: Android/iOS through
+   * Firebase Cloud Messaging, browsers through standard Web Push.
+   */
   async sendToUser(
     userId: string,
     payload: { title: string; body: string; data?: Record<string, string> },
   ): Promise<number> {
-    await this.initialization;
-    if (!this.app || this.initFailed) return 0;
     const tokens = await this.prisma.deviceToken.findMany({
       where: { userId, isActive: true },
-      select: { id: true, token: true },
+      select: { id: true, token: true, platform: true },
     });
     if (tokens.length === 0) return 0;
+    const web = tokens.filter((t) => t.platform === DevicePlatform.WEB);
+    const mobile = tokens.filter((t) => t.platform !== DevicePlatform.WEB);
+    const [mobileSent, webSent] = await Promise.all([
+      this.sendFcm(mobile, payload),
+      this.sendWebPush(web, payload),
+    ]);
+    return mobileSent + webSent;
+  }
+
+  private async sendFcm(
+    tokens: { id: string; token: string }[],
+    payload: { title: string; body: string; data?: Record<string, string> },
+  ): Promise<number> {
+    if (tokens.length === 0) return 0;
+    await this.initialization;
+    if (!this.app || this.initFailed) return 0;
 
     try {
       const { getMessaging } = await import('firebase-admin/messaging');
@@ -114,6 +151,52 @@ export class FcmService {
       );
       return 0;
     }
+  }
+
+  private async sendWebPush(
+    tokens: { id: string; token: string }[],
+    payload: { title: string; body: string; data?: Record<string, string> },
+  ): Promise<number> {
+    if (tokens.length === 0 || !this.webPushReady) return 0;
+    const body = JSON.stringify({ title: payload.title, body: payload.body, data: payload.data ?? {} });
+    let sent = 0;
+    const expired: string[] = [];
+    await Promise.all(tokens.map(async ({ id, token }) => {
+      let subscription: PushSubscription;
+      try {
+        subscription = JSON.parse(token) as PushSubscription;
+      } catch {
+        expired.push(id);
+        return;
+      }
+      try {
+        await webpush.sendNotification(subscription, body, {
+          TTL: 24 * 60 * 60,
+          urgency: 'high',
+          vapidDetails: {
+            subject: this.webPushKeys.subject,
+            publicKey: this.webPushKeys.publicKey!,
+            privateKey: this.webPushKeys.privateKey!,
+          },
+        });
+        sent += 1;
+      } catch (error) {
+        const status = (error as { statusCode?: number }).statusCode;
+        // 404/410: the browser dropped the subscription.
+        if (status === 404 || status === 410) expired.push(id);
+        else this.logger.warn(`Web push failed (${status ?? 'network'}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }));
+    if (expired.length > 0) {
+      await this.prisma.deviceToken.updateMany({ where: { id: { in: expired } }, data: { isActive: false } });
+    }
+    if (sent > 0) {
+      await this.prisma.deviceToken.updateMany({
+        where: { id: { in: tokens.map((t) => t.id).filter((id) => !expired.includes(id)) } },
+        data: { lastUsedAt: new Date() },
+      });
+    }
+    return sent;
   }
 
   async registerDevice(

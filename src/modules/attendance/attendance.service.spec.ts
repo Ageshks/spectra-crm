@@ -5,11 +5,12 @@ import { AttendanceService } from './attendance.service';
 describe('AttendanceService check-in status', () => {
   it('does not mark a check-in late based on office start time', async () => {
     jest.useFakeTimers();
-    jest.setSystemTime(new Date('2026-11-18T12:00:00.000Z'));
+    // 09:10 IST — inside the morning check-in window.
+    jest.setSystemTime(new Date('2026-11-18T03:40:00.000Z'));
     const record = {
       id: 'attendance-1',
       employeeId: 'employee-1',
-      checkInTime: new Date('2026-11-18T12:00:00.000Z'),
+      checkInTime: new Date('2026-11-18T03:40:00.000Z'),
       status: AttendanceStatus.PRESENT,
     };
     const prisma = {
@@ -23,6 +24,7 @@ describe('AttendanceService check-in status', () => {
       { log: jest.fn().mockResolvedValue(undefined) } as never,
       { getBoolean: jest.fn().mockResolvedValue(false) } as never,
       { isWorkingDate: jest.fn().mockResolvedValue(true) } as never,
+    { notify: jest.fn().mockResolvedValue('n-1') } as never,
     );
 
     try {
@@ -41,5 +43,92 @@ describe('AttendanceService check-in status', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  const actor = {
+    id: 'employee-user-1',
+    email: 'employee@example.test',
+    role: Role.EMPLOYEE,
+    isActive: true,
+    companyId: 'company-1',
+    employeeId: 'employee-1',
+  };
+
+  const serviceWith = (prisma: unknown) => new AttendanceService(
+    prisma as never,
+    { log: jest.fn().mockResolvedValue(undefined) } as never,
+    {
+      getBoolean: jest.fn().mockResolvedValue(false),
+      getNumber: jest.fn().mockResolvedValue(240),
+    } as never,
+    { isWorkingDate: jest.fn().mockResolvedValue(true) } as never,
+    { notify: jest.fn().mockResolvedValue('n-1') } as never,
+  );
+
+  it.each([
+    ['08:59 IST', '2026-11-18T03:29:00.000Z'],
+    ['09:31 IST', '2026-11-18T04:01:00.000Z'],
+    ['13:29 IST', '2026-11-18T07:59:00.000Z'],
+    ['14:16 IST', '2026-11-18T08:46:00.000Z'],
+  ])('rejects check-in outside the windows (%s)', async (_label, instant) => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date(instant));
+    const prisma = { attendance: { findUnique: jest.fn(), create: jest.fn() } };
+    try {
+      await expect(serviceWith(prisma).checkIn({}, actor)).rejects.toThrow('Check-in is closed');
+      expect(prisma.attendance.create).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('accepts check-in in the afternoon window (14:15 IST)', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-18T08:45:30.000Z'));
+    const prisma = {
+      attendance: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'a-1' }),
+      },
+    };
+    try {
+      await serviceWith(prisma).checkIn({}, actor);
+      expect(prisma.attendance.create).toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('requires a location to check out', async () => {
+    const prisma = { attendance: { findUnique: jest.fn() } };
+    await expect(serviceWith(prisma).checkOut({}, actor)).rejects.toThrow('location is required');
+    expect(prisma.attendance.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('counts only regular time up to 17:30 and stores the check-out location', async () => {
+    const checkInTime = new Date('2026-11-18T03:35:00.000Z'); // 09:05 IST
+    const prisma = {
+      attendance: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ id: 'a-1' }),
+      },
+    };
+    // 18:10 IST — later than the end of regular time.
+    await serviceWith(prisma).closeAttendance(
+      { id: 'a-1', checkInTime, status: AttendanceStatus.PRESENT },
+      new Date('2026-11-18T12:40:00.000Z'),
+      'company-1',
+      { latitude: 12.5, longitude: 75.1 },
+    );
+    expect(prisma.attendance.updateMany).toHaveBeenCalledWith({
+      where: { id: 'a-1', checkOutTime: null },
+      data: {
+        checkOutTime: new Date('2026-11-18T12:00:00.000Z'),
+        checkOutLatitude: 12.5,
+        checkOutLongitude: 75.1,
+        workingMinutes: 505,
+        status: AttendanceStatus.PRESENT,
+      },
+    });
   });
 });

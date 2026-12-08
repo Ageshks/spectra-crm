@@ -3,9 +3,10 @@ import { DevicePlatform, NotificationType } from '@prisma/client';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
 
 export class RegisterDeviceDto {
+  /** FCM registration token, or a browser PushSubscription as JSON (WEB). */
   @IsString()
   @IsNotEmpty()
-  @MaxLength(512)
+  @MaxLength(4096)
   token!: string;
 
   @IsIn(Object.values(DevicePlatform))
@@ -24,4 +25,11 @@ export class ListNotificationsDto extends PaginationDto {
 
   @IsOptional()
   isRead?: boolean;
+}
+
+export class RemoveDeviceDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4096)
+  token!: string;
 }

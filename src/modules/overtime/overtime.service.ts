@@ -8,7 +8,13 @@ import { NotificationType, OvertimePaymentStatus, OvertimeStatus, Prisma, Role, 
 import { Cron } from '@nestjs/schedule';
 import { AuditService } from '../../common/audit/audit.module';
 import { AuthUser } from '../../common/types/auth.types';
-import { timeOfDayInTz, todayDateString } from '../../common/utils/date.util';
+import {
+  addDays,
+  minutesOfDayInTz,
+  minutesToTime,
+  timeToMinutes,
+  todayDateString,
+} from '../../common/utils/date.util';
 import {
   normalizePagination,
   paginated,
@@ -16,6 +22,11 @@ import {
   safeOrderBy,
 } from '../../common/utils/pagination.util';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  atLocalMinutes,
+  WORKDAY_END_MINUTES,
+  workdayEndOn,
+} from '../attendance/attendance-policy';
 import { AttendanceService } from '../attendance/attendance.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -45,9 +56,9 @@ const overtimeInclude = {
   approvedBy: { select: { id: true, firstName: true, lastName: true } },
 } satisfies Prisma.OvertimeInclude;
 
-const STANDARD_SHIFT_MINUTES = 8 * 60;
-const AUTO_CHECKOUT_MINUTES = STANDARD_SHIFT_MINUTES + 30;
-const OVERTIME_APPLICATION_WINDOW_MINUTES = 45;
+/** Overtime can only be requested for time after 17:30 and before midnight. */
+const LATEST_OVERTIME_END_MINUTES = 23 * 60 + 59;
+/** Reminder goes out ten minutes before regular time ends (17:20). */
 const OVERTIME_REMINDER_LEAD_MINUTES = 10;
 type OvertimeOwner = { employeeId: string; managerId?: never } | { managerId: string; employeeId?: never };
 
@@ -84,17 +95,43 @@ export class OvertimeService {
     }))?.companyId ?? null;
   }
 
-  private async hasOngoingWork(owner: OvertimeOwner): Promise<boolean> {
+  /**
+   * The job-in-progress rule: overtime is allowed only when the staff member
+   * has work in progress, or finished a job after 17:30 on that day (so a job
+   * completed at 8 PM can still be claimed afterwards).
+   */
+  private async hasOvertimeWork(owner: OvertimeOwner, day: Date): Promise<boolean> {
+    const after = workdayEndOn(day);
+    const before = atLocalMinutes(addDays(day, 1), 0);
+    const completedLate = { completedAt: { gte: after, lt: before } };
     if (owner.employeeId) {
       return !!await this.prisma.workAssignment.findFirst({
-        where: { employeeId: owner.employeeId, status: WorkAssignmentStatus.IN_PROGRESS },
+        where: {
+          employeeId: owner.employeeId,
+          OR: [{ status: WorkAssignmentStatus.IN_PROGRESS }, completedLate],
+        },
         select: { id: true },
       });
     }
     return !!await this.prisma.workOrder.findFirst({
-      where: { managerId: owner.managerId, status: 'IN_PROGRESS' },
+      where: { managerId: owner.managerId, OR: [{ status: 'IN_PROGRESS' }, completedLate] },
       select: { id: true },
     });
+  }
+
+  /**
+   * Resolves the requested overtime span. Staff submit `startTime`/`endTime`
+   * (HH:mm, after 17:30); older app versions send only `requestedMinutes`,
+   * which is taken to start at 17:30.
+   */
+  private overtimeSpan(dto: CreateOvertimeDto): { start: number; end: number } {
+    if (dto.startTime && dto.endTime) {
+      return { start: timeToMinutes(dto.startTime), end: timeToMinutes(dto.endTime) };
+    }
+    if (dto.requestedMinutes) {
+      return { start: WORKDAY_END_MINUTES, end: WORKDAY_END_MINUTES + dto.requestedMinutes };
+    }
+    throw new BadRequestException('Provide the overtime start and end time');
   }
 
   async request(dto: CreateOvertimeDto, actor: AuthUser): Promise<unknown> {
@@ -103,50 +140,46 @@ export class OvertimeService {
     if (!companyId || (actor.role !== Role.SUPER_ADMIN && companyId !== actor.companyId)) {
       throw new ForbiddenException('Staff member is outside your company');
     }
-    const probe = new Date(`${dto.date}T00:00:00`);
-    if (Number.isNaN(probe.getTime())) throw new BadRequestException('Invalid date');
+    const date = dto.date.slice(0, 10);
+    const day = new Date(`${date}T00:00:00.000Z`);
+    if (Number.isNaN(day.getTime())) throw new BadRequestException('Invalid date');
 
-    const dayStart = new Date(`${dto.date}T00:00:00`);
-    const dayEnd = new Date(`${dto.date}T23:59:59.999`);
-    const record = await this.prisma.attendance.findFirst({
-      where: { ...owner, date: { gte: dayStart, lte: dayEnd } },
-    });
+    const now = new Date();
+    const today = todayDateString(now);
+    const yesterday = todayDateString(addDays(now, -1));
+    const isStaffRequest = actor.role === Role.EMPLOYEE || actor.role === Role.MANAGER;
+    if (isStaffRequest) {
+      if (date !== today && date !== yesterday) {
+        throw new BadRequestException('Overtime can be requested for today or yesterday only');
+      }
+      if (date === today && minutesOfDayInTz(now) < WORKDAY_END_MINUTES) {
+        throw new BadRequestException('Overtime can be requested after regular working time ends at 5:30 PM');
+      }
+    }
+
+    const record = await this.prisma.attendance.findFirst({ where: { ...owner, date: day } });
     if (!record?.checkInTime) {
       throw new BadRequestException('Overtime requires an attendance check-in for that day');
     }
-    const ongoingWork = await this.hasOngoingWork(owner);
-    const autoCheckedOut = !!record.checkOutTime &&
-      (record.workingMinutes === STANDARD_SHIFT_MINUTES ||
-        record.workingMinutes === AUTO_CHECKOUT_MINUTES) &&
-      ongoingWork;
-    if (!ongoingWork) {
-      throw new BadRequestException('You can request overtime during an active shift only while you have work in progress');
-    }
-    const endTime = record.checkOutTime ?? new Date();
-    const overtimeDeadline = new Date(
-      record.checkInTime.getTime() +
-        (STANDARD_SHIFT_MINUTES + OVERTIME_APPLICATION_WINDOW_MINUTES) * 60_000,
-    );
-    if (new Date() > overtimeDeadline) {
-      throw new BadRequestException('The 45-minute overtime application window has closed');
-    }
-    const elapsedMinutes = Math.floor(
-      (endTime.getTime() - record.checkInTime.getTime()) / 60_000,
-    );
-    const requiredMinutes = STANDARD_SHIFT_MINUTES;
-    if (autoCheckedOut) {
-      if (!dto.requestedMinutes) {
-        throw new BadRequestException('requestedMinutes is required when attendance was automatically checked out');
-      }
-    } else if (elapsedMinutes <= requiredMinutes) {
+    const localDay = atLocalMinutes(day, 12 * 60); // any instant inside that local day
+    if (isStaffRequest && !(await this.hasOvertimeWork(owner, localDay))) {
       throw new BadRequestException(
-        'Overtime requires more than 8 hours from check-in',
+        'Overtime can be requested only while you have work in progress, or for work completed after 5:30 PM',
       );
     }
-    const durationMinutes = autoCheckedOut ? dto.requestedMinutes! : elapsedMinutes - requiredMinutes;
-    const overtimeStart = new Date(record.checkInTime.getTime() + (autoCheckedOut ? STANDARD_SHIFT_MINUTES : requiredMinutes) * 60_000);
-    const overtimeEnd = autoCheckedOut ? new Date(overtimeStart.getTime() + durationMinutes * 60_000) : endTime;
-    const formatTime = (value: Date): string => timeOfDayInTz(value);
+
+    const { start, end } = this.overtimeSpan(dto);
+    if (start < WORKDAY_END_MINUTES) {
+      throw new BadRequestException('Overtime must start at or after 5:30 PM');
+    }
+    if (end <= start) throw new BadRequestException('Overtime end time must be after the start time');
+    if (end > LATEST_OVERTIME_END_MINUTES) {
+      throw new BadRequestException('Overtime must end before midnight');
+    }
+    if (date === today && atLocalMinutes(localDay, end) > now) {
+      throw new BadRequestException('Overtime end time cannot be in the future');
+    }
+    const durationMinutes = end - start;
 
     const dup = await this.prisma.overtime.findFirst({
       where: { attendanceId: record.id, status: { not: OvertimeStatus.REJECTED } },
@@ -158,10 +191,10 @@ export class OvertimeService {
         ...owner,
         attendanceId: record.id,
         date: record.date,
-        startTime: formatTime(overtimeStart),
-        endTime: formatTime(overtimeEnd),
+        startTime: `${minutesToTime(start)}:00`,
+        endTime: `${minutesToTime(end)}:00`,
         durationMinutes,
-        breakMinutes: 60,
+        breakMinutes: 0,
         reason: dto.reason,
         status: OvertimeStatus.PENDING,
       },
@@ -170,38 +203,39 @@ export class OvertimeService {
     await this.audit.log({
       action: 'REQUEST_OVERTIME', module: 'overtime',
       entity: 'Overtime', entityId: created.id, userId: actor.id,
-      newValues: { durationMinutes, breakMinutes: 60 } as Prisma.InputJsonValue,
+      newValues: { durationMinutes, startTime: created.startTime, endTime: created.endTime } as Prisma.InputJsonValue,
     });
+    const staffUser = created.employee?.user ?? created.manager?.user;
+    const staffName = staffUser ? `${staffUser.firstName} ${staffUser.lastName}`.trim() : 'A staff member';
+    await this.notifications.notifyCompanyRoles(
+      companyId,
+      [Role.ADMIN, Role.MANAGER],
+      {
+        title: 'Overtime approval needed',
+        message: `${staffName} requested ${Math.floor(durationMinutes / 60)}h ${durationMinutes % 60}m overtime on ${date} (${minutesToTime(start)}–${minutesToTime(end)}).`,
+        type: NotificationType.OVERTIME_REQUESTED,
+        referenceType: 'overtime',
+        referenceId: created.id,
+      },
+      [actor.id],
+    );
     return created;
   }
 
   async eligibilityToday(actor: AuthUser): Promise<unknown> {
     const owner = await this.resolveOwner(actor);
-    const today = todayDateString(new Date());
-    const dayStart = new Date(`${today}T00:00:00`);
-    const dayEnd = new Date(`${today}T23:59:59.999`);
-    const [attendance, ongoingWork] = await Promise.all([
-      this.prisma.attendance.findFirst({ where: { ...owner, date: { gte: dayStart, lte: dayEnd } } }),
-      this.hasOngoingWork(owner),
-    ]);
     const now = new Date();
-    const eligibleAt = attendance?.checkInTime ? new Date(attendance.checkInTime.getTime() + STANDARD_SHIFT_MINUTES * 60_000) : null;
-    const applicationDeadline = eligibleAt
-      ? new Date(eligibleAt.getTime() + OVERTIME_APPLICATION_WINDOW_MINUTES * 60_000)
-      : null;
+    const today = todayDateString(now);
+    const attendance = await this.prisma.attendance.findFirst({
+      where: { ...owner, date: new Date(`${today}T00:00:00.000Z`) },
+    });
+    const ongoingWork = await this.hasOvertimeWork(owner, now);
+    const eligibleAt = workdayEndOn(now);
+    const applicationDeadline = atLocalMinutes(addDays(now, 1), 24 * 60 - 1);
     const existing = attendance ? await this.prisma.overtime.findFirst({
       where: { attendanceId: attendance.id, status: { not: OvertimeStatus.REJECTED } },
       include: overtimeInclude,
     }) : null;
-    const elapsedMinutes = attendance?.checkInTime
-      ? attendance.checkOutTime
-        ? attendance.workingMinutes ?? 0
-        : Math.floor((now.getTime() - attendance.checkInTime.getTime()) / 60_000)
-      : 0;
-    const autoCheckedOut = !!attendance?.checkOutTime &&
-      (attendance.workingMinutes === STANDARD_SHIFT_MINUTES ||
-        attendance.workingMinutes === AUTO_CHECKOUT_MINUTES) &&
-      ongoingWork;
     return {
       employeeId: owner.employeeId ?? null,
       managerId: owner.managerId ?? null,
@@ -211,110 +245,29 @@ export class OvertimeService {
       checkOutTime: attendance?.checkOutTime ?? null,
       eligibleAt,
       applicationDeadline,
+      earliestStartTime: minutesToTime(WORKDAY_END_MINUTES),
       hasOngoingWork: ongoingWork,
-      canApply: !!attendance?.checkInTime && !existing && now >= (eligibleAt ?? now) &&
-        now <= (applicationDeadline ?? now) &&
-        ongoingWork && (elapsedMinutes > STANDARD_SHIFT_MINUTES || autoCheckedOut),
+      canApply: !!attendance?.checkInTime && !existing && now >= eligibleAt && ongoingWork,
       existingRequest: existing,
     };
   }
 
-  /** Remind staff ten minutes before the standard shift threshold. */
-  @Cron('* * * * *', { name: 'overtime-ten-minute-reminder', timeZone: 'Asia/Kolkata' })
+  /** 17:20 — remind staff with work in progress that regular time ends soon. */
+  @Cron(`${30 - OVERTIME_REMINDER_LEAD_MINUTES} 17 * * *`, {
+    name: 'overtime-ten-minute-reminder',
+    timeZone: 'Asia/Kolkata',
+  })
   async remindBeforeOvertimeEligibility(): Promise<void> {
-    const reminderCutoff = new Date(Date.now() - (STANDARD_SHIFT_MINUTES - OVERTIME_REMINDER_LEAD_MINUTES) * 60_000);
-    const previousMinuteCutoff = new Date(reminderCutoff.getTime() - 60_000);
+    const today = new Date(`${todayDateString(new Date())}T00:00:00.000Z`);
     const attendances = await this.prisma.attendance.findMany({
       where: {
         OR: [{ employeeId: { not: null } }, { managerId: { not: null } }],
-        checkInTime: { gt: previousMinuteCutoff, lte: reminderCutoff },
+        date: today,
+        checkInTime: { not: null },
         checkOutTime: null,
       },
       select: {
         id: true,
-        employeeId: true,
-        managerId: true,
-        employee: {
-          select: {
-            userId: true,
-            assignments: {
-              where: { status: WorkAssignmentStatus.IN_PROGRESS },
-              select: { id: true },
-              take: 1,
-            },
-          },
-        },
-        manager: {
-          select: {
-            userId: true,
-            workOrders: {
-              where: { status: 'IN_PROGRESS' },
-              select: { id: true },
-              take: 1,
-            },
-          },
-        },
-      },
-      take: 500,
-    });
-
-    for (const attendance of attendances) {
-      const owner = attendance.employeeId
-        ? { employeeId: attendance.employeeId }
-        : attendance.managerId
-          ? { managerId: attendance.managerId }
-          : null;
-      const userId = attendance.employee?.userId ?? attendance.manager?.userId;
-      const hasOngoingWork = attendance.employee
-        ? attendance.employee.assignments.length > 0
-        : (attendance.manager?.workOrders.length ?? 0) > 0;
-      if (!owner || !userId || !hasOngoingWork) continue;
-      const existingOvertime = await this.prisma.overtime.findFirst({
-        where: {
-          attendanceId: attendance.id,
-          status: { not: OvertimeStatus.REJECTED },
-        },
-        select: { id: true },
-      });
-      if (existingOvertime) continue;
-
-      const existingReminder = await this.prisma.notification.findFirst({
-        where: {
-          userId,
-          type: NotificationType.OVERTIME_REMINDER,
-          referenceId: attendance.id,
-          message: { contains: '10 minutes' },
-        },
-        select: { id: true },
-      });
-      if (existingReminder) continue;
-
-      await this.notifications.notify({
-        userId,
-        title: 'Overtime application reminder',
-        message: 'Your 8-hour shift ends in 10 minutes. Finish active work before the shift ends. If work will continue past the shift, open Overtime in your staff profile and submit an overtime request.',
-        type: NotificationType.OVERTIME_REMINDER,
-        referenceType: 'overtime_reminder',
-        referenceId: attendance.id,
-      });
-    }
-  }
-
-  /** Automatically check out employees 30 minutes after their standard shift. */
-  @Cron('* * * * *', { name: 'attendance-eight-hour-thirty-minute-auto-checkout', timeZone: 'Asia/Kolkata' })
-  async autoCheckoutAfterStandardShift(): Promise<void> {
-    const threshold = new Date(Date.now() - AUTO_CHECKOUT_MINUTES * 60_000);
-    const attendances = await this.prisma.attendance.findMany({
-      where: {
-        OR: [{ employeeId: { not: null } }, { managerId: { not: null } }],
-        checkInTime: { lte: threshold },
-        checkOutTime: null,
-      },
-      select: {
-        id: true,
-        employeeId: true,
-        managerId: true,
-        checkInTime: true,
         employee: {
           select: {
             userId: true,
@@ -332,17 +285,89 @@ export class OvertimeService {
           },
         },
       },
+      take: 1000,
+    });
+
+    for (const attendance of attendances) {
+      const userId = attendance.employee?.userId ?? attendance.manager?.userId;
+      const hasOngoingWork = attendance.employee
+        ? attendance.employee.assignments.length > 0
+        : (attendance.manager?.workOrders.length ?? 0) > 0;
+      if (!userId || !hasOngoingWork) continue;
+      const existingReminder = await this.prisma.notification.findFirst({
+        where: {
+          userId,
+          type: NotificationType.OVERTIME_REMINDER,
+          referenceId: attendance.id,
+          message: { contains: '10 minutes' },
+        },
+        select: { id: true },
+      });
+      if (existingReminder) continue;
+
+      await this.notifications.notify({
+        userId,
+        title: 'Overtime application reminder',
+        message: 'Regular working time ends in 10 minutes (5:30 PM) and you will be checked out automatically. If your work continues, submit an overtime request with your start and end time from Overtime in your staff profile.',
+        type: NotificationType.OVERTIME_REMINDER,
+        referenceType: 'overtime_reminder',
+        referenceId: attendance.id,
+      });
+    }
+  }
+
+  /**
+   * Checks out everyone still checked in once regular time ends (17:30).
+   * Runs every minute so it also closes any day left open (e.g. server
+   * downtime at 17:30); those are closed at their own day's 17:30.
+   */
+  @Cron('* * * * *', { name: 'attendance-workday-end-auto-checkout', timeZone: 'Asia/Kolkata' })
+  async autoCheckoutAfterStandardShift(): Promise<void> {
+    const now = new Date();
+    const today = new Date(`${todayDateString(now)}T00:00:00.000Z`);
+    const dayOver = minutesOfDayInTz(now) >= WORKDAY_END_MINUTES;
+    const attendances = await this.prisma.attendance.findMany({
+      where: {
+        OR: [{ employeeId: { not: null } }, { managerId: { not: null } }],
+        checkInTime: { not: null },
+        checkOutTime: null,
+        date: dayOver ? { lte: today } : { lt: today },
+      },
+      select: {
+        id: true,
+        checkInTime: true,
+        status: true,
+        employee: {
+          select: {
+            userId: true,
+            companyId: true,
+            assignments: {
+              where: { status: WorkAssignmentStatus.IN_PROGRESS },
+              select: { id: true },
+              take: 1,
+            },
+          },
+        },
+        manager: {
+          select: {
+            userId: true,
+            companyId: true,
+            workOrders: { where: { status: 'IN_PROGRESS' }, select: { id: true }, take: 1 },
+          },
+        },
+      },
       take: 500,
     });
     for (const attendance of attendances) {
+      if (!attendance.checkInTime) continue;
       const userId = attendance.employee?.userId ?? attendance.manager?.userId;
-      if (!userId || !attendance.checkInTime) continue;
-      const checkOutTime = new Date(attendance.checkInTime.getTime() + AUTO_CHECKOUT_MINUTES * 60_000);
-      const updated = await this.prisma.attendance.updateMany({
-        where: { id: attendance.id, checkOutTime: null },
-        data: { checkOutTime, workingMinutes: AUTO_CHECKOUT_MINUTES },
-      });
-      if (updated.count === 0) continue;
+      const companyId = attendance.employee?.companyId ?? attendance.manager?.companyId;
+      const closed = await this.attendance.closeAttendance(
+        attendance,
+        workdayEndOn(attendance.checkInTime),
+        companyId,
+      );
+      if (!closed || !userId) continue;
       const hasOngoingWork = attendance.employee
         ? attendance.employee.assignments.length > 0
         : (attendance.manager?.workOrders.length ?? 0) > 0;
@@ -350,8 +375,8 @@ export class OvertimeService {
         userId,
         title: 'Attendance automatically checked out',
         message: hasOngoingWork
-          ? 'Your attendance was checked out after 8 hours 30 minutes. Work is still in progress; request overtime approval from your work profile.'
-          : 'Your attendance was checked out automatically after 8 hours 30 minutes.',
+          ? 'You were checked out at 5:30 PM, the end of regular working time. Your work is still in progress — after you finish, submit an overtime request with your start and end time for approval.'
+          : 'You were checked out automatically at 5:30 PM, the end of regular working time.',
         type: NotificationType.ATTENDANCE_AUTO_CHECKOUT,
         referenceType: hasOngoingWork ? 'overtime_reminder' : 'attendance',
         referenceId: attendance.id,

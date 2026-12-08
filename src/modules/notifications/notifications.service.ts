@@ -1,5 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { NotificationType } from '@prisma/client';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { NotificationType, Role } from '@prisma/client';
 import {
   normalizePagination,
   paginated,
@@ -8,6 +8,7 @@ import {
 import { PrismaService } from '../../database/prisma.service';
 import { QueueService } from '../../queues/queues.module';
 import { ListNotificationsDto } from './dto/notifications.dto';
+import { FcmService } from './fcm.service';
 
 export interface NotifyInput {
   userId: string;
@@ -21,9 +22,12 @@ export interface NotifyInput {
 
 @Injectable()
 export class NotificationsService {
+  private readonly logger = new Logger(NotificationsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly queues: QueueService,
+    private readonly fcm: FcmService,
   ) {}
 
   /** Persists an in-app notification and enqueues FCM delivery. */
@@ -38,7 +42,7 @@ export class NotificationsService {
         referenceId: input.referenceId,
       },
     });
-    await this.queues.enqueuePush({
+    const queued = await this.queues.enqueuePush({
       notificationId: notification.id,
       userId: input.userId,
       title: input.title,
@@ -47,7 +51,46 @@ export class NotificationsService {
       referenceType: input.referenceType,
       referenceId: input.referenceId,
     });
+    if (!queued) {
+      // Queue (Redis) unavailable: deliver directly so the push is not lost.
+      void this.fcm
+        .sendToUser(input.userId, {
+          title: input.title,
+          body: input.message,
+          data: Object.fromEntries(
+            Object.entries({
+              notificationId: notification.id,
+              type: input.type ?? NotificationType.GENERAL,
+              referenceType: input.referenceType,
+              referenceId: input.referenceId,
+            }).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+          ),
+        })
+        .catch((error: unknown) =>
+          this.logger.warn(`Direct push failed: ${error instanceof Error ? error.message : String(error)}`),
+        );
+    }
     return notification.id;
+  }
+
+  /**
+   * Notifies every active user with one of [roles] in the company (e.g. the
+   * admins and managers who must act on an overtime request).
+   */
+  async notifyCompanyRoles(
+    companyId: string | null | undefined,
+    roles: Role[],
+    input: Omit<NotifyInput, 'userId'>,
+    excludeUserIds: string[] = [],
+  ): Promise<void> {
+    if (!companyId) return;
+    const users = await this.prisma.user.findMany({
+      where: { companyId, role: { in: roles }, isActive: true, id: { notIn: excludeUserIds } },
+      select: { id: true },
+    });
+    for (const user of users) {
+      await this.notify({ ...input, userId: user.id });
+    }
   }
 
   async notifyMany(inputs: NotifyInput[]): Promise<void> {

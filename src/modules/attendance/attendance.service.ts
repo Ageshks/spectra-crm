@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { AttendanceStatus, Prisma, Role } from '@prisma/client';
+import { Attendance, AttendanceStatus, NotificationType, OvertimeStatus, Prisma, Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.module';
 import { SETTING_KEYS } from '../../common/constants';
 import { SettingsService } from '../../common/settings/settings.module';
@@ -17,8 +17,24 @@ import {
   safeOrderBy,
 } from '../../common/utils/pagination.util';
 import { PrismaService } from '../../database/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { WorkingCalendarService } from '../working-calendar/working-calendar.service';
-import { CheckInDto, CheckOutDto, ListAttendanceDto, RegularizeAttendanceDto } from './dto/attendance.dto';
+import {
+  CheckInDto,
+  CheckOutDto,
+  ListAttendanceDto,
+  MonthlyReportDto,
+  RegularizeAttendanceDto,
+} from './dto/attendance.dto';
+import {
+  activeCheckInWindow,
+  CHECK_IN_WINDOWS_TEXT,
+  checkInStatus,
+  computeDailyCredit,
+  REQUIRED_DAILY_MINUTES,
+  regularMinutesBetween,
+  workdayEndOn,
+} from './attendance-policy';
 
 export const attendanceInclude = {
   employee: {
@@ -63,6 +79,7 @@ export class AttendanceService {
     private readonly audit: AuditService,
     private readonly settings: SettingsService,
     private readonly workingCalendar: WorkingCalendarService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   async resolveEmployeeId(actor: AuthUser): Promise<string> {
@@ -101,6 +118,11 @@ export class AttendanceService {
     if (!(await this.workingCalendar.isWorkingDate(todayDateString(now), actor.companyId))) {
       throw new BadRequestException('Today is marked as a non-working day in the working calendar');
     }
+    if (!activeCheckInWindow(now)) {
+      throw new BadRequestException(
+        `Check-in is closed. You can check in between ${CHECK_IN_WINDOWS_TEXT}.`,
+      );
+    }
     const gpsEnabled = await this.settings.getBoolean(SETTING_KEYS.GPS_ATTENDANCE_ENABLED, false, actor.companyId);
     if (gpsEnabled && !isValidCoordinate(dto.latitude, dto.longitude)) {
       throw new BadRequestException('Valid latitude and longitude are required');
@@ -137,9 +159,12 @@ export class AttendanceService {
 
   async checkOut(dto: CheckOutDto, actor: AuthUser): Promise<unknown> {
     const staff = await this.resolveStaff(actor);
-    const gpsEnabled = await this.settings.getBoolean(SETTING_KEYS.GPS_ATTENDANCE_ENABLED, false, actor.companyId);
-    if (gpsEnabled && !isValidCoordinate(dto.latitude, dto.longitude)) {
-      throw new BadRequestException('Valid latitude and longitude are required');
+    // Check-out location is always captured so admins can see where staff
+    // left from (Attendance → Open map).
+    if (!isValidCoordinate(dto.latitude, dto.longitude)) {
+      throw new BadRequestException(
+        'Your location is required to check out. Allow location access and try again.',
+      );
     }
     const now = new Date();
     const today = new Date(todayDateString(now));
@@ -157,23 +182,179 @@ export class AttendanceService {
     if (now.getTime() < record.checkInTime.getTime()) {
       throw new BadRequestException('Check-out cannot be before check-in');
     }
-    const workingMinutes = Math.floor((now.getTime() - record.checkInTime.getTime()) / 60000);
-    const minHalfDay = await this.settings.getNumber(SETTING_KEYS.MIN_HALF_DAY_MINUTES, 240, actor.companyId);
-    const status = workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status;
-    const updated = await this.prisma.attendance.update({
-      where: { id: record.id },
-      data: {
-        checkOutTime: now, checkOutLatitude: dto.latitude, checkOutLongitude: dto.longitude,
-        workingMinutes, status,
-      },
-      include: attendanceInclude,
+    const updated = await this.closeAttendance(record, now, actor.companyId, {
+      latitude: dto.latitude,
+      longitude: dto.longitude,
     });
+    if (!updated) throw new BadRequestException('You have already checked out today');
     await this.audit.log({
       action: 'ATTENDANCE_CHECK_OUT', module: 'attendance',
       entity: 'Attendance', entityId: record.id, userId: actor.id,
-      newValues: { workingMinutes } as unknown as Prisma.InputJsonValue,
+      newValues: { workingMinutes: updated.workingMinutes } as unknown as Prisma.InputJsonValue,
     });
     return attendanceResponse(updated);
+  }
+
+  /**
+   * Closes an open attendance record. Only regular time (up to 17:30) is
+   * counted as working minutes — time after that is overtime and counts only
+   * once an overtime request is approved. Returns null if the record was
+   * already closed (e.g. by the 17:30 auto check-out racing a manual one).
+   */
+  async closeAttendance(
+    record: Pick<Attendance, 'id' | 'checkInTime' | 'status'>,
+    checkOutTime: Date,
+    companyId: string | null | undefined,
+    location?: { latitude?: number; longitude?: number },
+  ): Promise<AttendanceRecord | null> {
+    if (!record.checkInTime) return null;
+    const cappedCheckOut = new Date(
+      Math.min(checkOutTime.getTime(), workdayEndOn(record.checkInTime).getTime()),
+    );
+    const workingMinutes = regularMinutesBetween(record.checkInTime, cappedCheckOut);
+    const minHalfDay = await this.settings.getNumber(
+      SETTING_KEYS.MIN_HALF_DAY_MINUTES, 240, companyId ?? undefined,
+    );
+    const status = workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status;
+    const closed = await this.prisma.attendance.updateMany({
+      where: { id: record.id, checkOutTime: null },
+      data: {
+        checkOutTime: cappedCheckOut,
+        checkOutLatitude: location?.latitude ?? null,
+        checkOutLongitude: location?.longitude ?? null,
+        workingMinutes,
+        status,
+      },
+    });
+    if (closed.count === 0) return null;
+    return this.prisma.attendance.findUnique({ where: { id: record.id }, include: attendanceInclude });
+  }
+
+  /** Whether check-in is open right now, plus the configured windows. */
+  checkInWindow(): unknown {
+    return checkInStatus(new Date());
+  }
+
+  /**
+   * Monthly attendance for one staff member: every recorded day with its
+   * check-in/out times and locations, regular minutes, approved overtime and
+   * how that overtime was applied (shortfall first, remainder = overtime).
+   */
+  async monthlyReport(query: MonthlyReportDto, actor: AuthUser) {
+    let owner: { employeeId: string } | { managerId: string };
+    if (actor.role === Role.EMPLOYEE) {
+      owner = { employeeId: await this.resolveEmployeeId(actor) };
+    } else if (query.employeeId) {
+      owner = { employeeId: query.employeeId };
+    } else if (query.managerId) {
+      owner = { managerId: query.managerId };
+    } else if (actor.role === Role.MANAGER) {
+      owner = { managerId: await this.resolveManagerId(actor) };
+    } else {
+      throw new BadRequestException('Provide employeeId or managerId');
+    }
+
+    const profile = 'employeeId' in owner
+      ? await this.prisma.employee.findUnique({
+          where: { id: owner.employeeId },
+          select: { companyId: true, employeeNo: true, user: { select: { firstName: true, lastName: true } } },
+        })
+      : await this.prisma.manager.findUnique({
+          where: { id: owner.managerId },
+          select: { companyId: true, user: { select: { firstName: true, lastName: true } } },
+        });
+    if (!profile) throw new NotFoundException('Staff profile not found');
+    if (actor.role !== Role.SUPER_ADMIN && profile.companyId !== actor.companyId) {
+      throw new ForbiddenException('Staff member is outside your company');
+    }
+
+    const [year, month] = query.month.split('-').map(Number);
+    const from = new Date(Date.UTC(year, month - 1, 1));
+    const to = new Date(Date.UTC(year, month, 0));
+    const [records, overtimes] = await Promise.all([
+      this.prisma.attendance.findMany({
+        where: { ...owner, date: { gte: from, lte: to } },
+        orderBy: { date: 'asc' },
+      }),
+      this.prisma.overtime.findMany({
+        where: { ...owner, date: { gte: from, lte: to } },
+        orderBy: { date: 'asc' },
+        select: {
+          id: true, date: true, startTime: true, endTime: true, durationMinutes: true,
+          status: true, reason: true, attendanceId: true,
+        },
+      }),
+    ]);
+
+    const dayKey = (date: Date): string => date.toISOString().slice(0, 10);
+    const overtimeByDay = new Map<string, typeof overtimes>();
+    for (const overtime of overtimes) {
+      const key = dayKey(overtime.date);
+      overtimeByDay.set(key, [...(overtimeByDay.get(key) ?? []), overtime]);
+    }
+    const keys = new Set([...records.map((r) => dayKey(r.date)), ...overtimeByDay.keys()]);
+    const recordByDay = new Map(records.map((r) => [dayKey(r.date), r]));
+
+    const totals = {
+      daysPresent: 0, regularMinutes: 0, approvedOvertimeMinutes: 0,
+      pendingOvertimeMinutes: 0, overtimeUsedForShortfall: 0,
+      remainingShortfallMinutes: 0, netOvertimeMinutes: 0, creditedMinutes: 0,
+    };
+    const days = [...keys].sort().map((date) => {
+      const record = recordByDay.get(date);
+      const dayOvertimes = overtimeByDay.get(date) ?? [];
+      const approved = dayOvertimes
+        .filter((o) => o.status === OvertimeStatus.APPROVED)
+        .reduce((sum, o) => sum + o.durationMinutes, 0);
+      const pending = dayOvertimes
+        .filter((o) => o.status === OvertimeStatus.PENDING)
+        .reduce((sum, o) => sum + o.durationMinutes, 0);
+      const regular = record?.workingMinutes ?? 0;
+      const worked = !!record?.checkInTime;
+      // Leave / absence days are not expected to meet the daily requirement.
+      const credit = worked
+        ? computeDailyCredit(regular, approved)
+        : { ...computeDailyCredit(REQUIRED_DAILY_MINUTES, approved), regularMinutes: 0, creditedMinutes: approved };
+      if (worked) totals.daysPresent += 1;
+      totals.regularMinutes += credit.regularMinutes;
+      totals.approvedOvertimeMinutes += credit.approvedOvertimeMinutes;
+      totals.pendingOvertimeMinutes += pending;
+      totals.overtimeUsedForShortfall += credit.overtimeUsedForShortfall;
+      totals.netOvertimeMinutes += credit.netOvertimeMinutes;
+      totals.creditedMinutes += credit.creditedMinutes;
+      // Today's shortfall is not final until the day ends.
+      const open = !!record?.checkInTime && !record.checkOutTime;
+      if (worked && !open) totals.remainingShortfallMinutes += credit.remainingShortfallMinutes;
+      return {
+        date,
+        attendanceId: record?.id ?? null,
+        status: record?.status ?? null,
+        checkInTime: record?.checkInTime ?? null,
+        checkOutTime: record?.checkOutTime ?? null,
+        checkInLatitude: record?.checkInLatitude ?? null,
+        checkInLongitude: record?.checkInLongitude ?? null,
+        checkOutLatitude: record?.checkOutLatitude ?? null,
+        checkOutLongitude: record?.checkOutLongitude ?? null,
+        autoCheckedOut: !!record?.checkOutTime && record.checkOutLatitude == null,
+        inProgress: open,
+        pendingOvertimeMinutes: pending,
+        overtimes: dayOvertimes,
+        ...credit,
+      };
+    });
+
+    const user = profile.user;
+    return {
+      month: query.month,
+      requiredDailyMinutes: REQUIRED_DAILY_MINUTES,
+      staff: {
+        ...owner,
+        name: `${user.firstName} ${user.lastName}`.trim(),
+        employeeNo: 'employeeNo' in profile ? profile.employeeNo : null,
+      },
+      totals,
+      days,
+    };
   }
 
   async today(actor: AuthUser): Promise<unknown> {
@@ -222,6 +403,18 @@ export class AttendanceService {
       oldValues: existing ? { status: existing.status } as Prisma.InputJsonValue : undefined,
       newValues: { status: dto.status, date: dto.date } as Prisma.InputJsonValue,
     });
+    const staffUserId = record.employee?.user.id ?? record.manager?.user.id;
+    if (staffUserId && staffUserId !== actor.id) {
+      const label = dto.status.replace('_', ' ').toLowerCase();
+      await this.notifications.notify({
+        userId: staffUserId,
+        title: 'Attendance updated',
+        message: `Your attendance for ${dto.date.slice(0, 10)} was marked as ${label} by an administrator.`,
+        type: NotificationType.ATTENDANCE_UPDATED,
+        referenceType: 'attendance',
+        referenceId: record.id,
+      });
+    }
     return attendanceResponse(record);
   }
 

@@ -1,7 +1,8 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { OfficeTaskStatus, Role } from '@prisma/client';
+import { NotificationType, OfficeTaskStatus, Role } from '@prisma/client';
 import { AuthUser } from '../../common/types/auth.types';
 import { PrismaService } from '../../database/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CreateOfficeTaskDto } from './dto/office-tasks.dto';
 
 const officeTaskInclude = {
@@ -11,7 +12,10 @@ const officeTaskInclude = {
 
 @Injectable()
 export class OfficeTasksService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly notifications: NotificationsService,
+  ) {}
 
   async list(actor: AuthUser) {
     if (actor.role !== Role.SUPER_ADMIN && !actor.companyId) {
@@ -56,7 +60,7 @@ export class OfficeTasksService {
     if (!assignee) throw new BadRequestException('Choose an active staff member or manager in your company');
     const companyId = actor.role === Role.SUPER_ADMIN ? assignee.companyId : actor.companyId;
     if (!companyId) throw new BadRequestException('Company is required to assign an office task');
-    return this.prisma.officeTask.create({
+    const task = await this.prisma.officeTask.create({
       data: {
         companyId,
         title: dto.title.trim(),
@@ -67,6 +71,18 @@ export class OfficeTasksService {
       },
       include: officeTaskInclude,
     });
+    const due = task.dueDate
+      ? ` Due ${task.dueDate.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'Asia/Kolkata' })}.`
+      : '';
+    await this.notifications.notify({
+      userId: task.assigneeId,
+      title: 'New office work assigned',
+      message: `${task.createdBy.firstName} assigned you "${task.title}".${due}`,
+      type: NotificationType.OFFICE_TASK_ASSIGNED,
+      referenceType: 'officeTask',
+      referenceId: task.id,
+    });
+    return task;
   }
 
   async updateStatus(id: string, status: OfficeTaskStatus, actor: AuthUser) {
@@ -86,7 +102,7 @@ export class OfficeTasksService {
     if (next[task.status] !== status) {
       throw new BadRequestException(`Office tasks must move from ${task.status} to ${next[task.status] ?? 'no further status'}`);
     }
-    return this.prisma.officeTask.update({
+    const updated = await this.prisma.officeTask.update({
       where: { id },
       data: {
         status,
@@ -94,5 +110,23 @@ export class OfficeTasksService {
       },
       include: officeTaskInclude,
     });
+    // Tell the other side of the task: the assigner when the assignee moves
+    // it forward, the assignee when someone else updates it for them.
+    const recipient = actor.id === updated.assigneeId ? updated.createdById : updated.assigneeId;
+    if (recipient !== actor.id) {
+      const who = `${updated.assignee.firstName} ${updated.assignee.lastName}`.trim();
+      const label = status === OfficeTaskStatus.COMPLETED ? 'completed' : 'in progress';
+      await this.notifications.notify({
+        userId: recipient,
+        title: status === OfficeTaskStatus.COMPLETED ? 'Office work completed' : 'Office work in progress',
+        message: recipient === updated.createdById
+          ? `${who} marked "${updated.title}" as ${label}.`
+          : `"${updated.title}" was marked as ${label}.`,
+        type: NotificationType.OFFICE_TASK_UPDATED,
+        referenceType: 'officeTask',
+        referenceId: updated.id,
+      });
+    }
+    return updated;
   }
 }
