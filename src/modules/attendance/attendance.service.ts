@@ -123,9 +123,12 @@ export class AttendanceService {
         `Check-in is closed. You can check in between ${CHECK_IN_WINDOWS_TEXT}.`,
       );
     }
-    const gpsEnabled = await this.settings.getBoolean(SETTING_KEYS.GPS_ATTENDANCE_ENABLED, false, actor.companyId);
-    if (gpsEnabled && !isValidCoordinate(dto.latitude, dto.longitude)) {
-      throw new BadRequestException('Valid latitude and longitude are required');
+    // Check-in location is always captured so admins can see where staff
+    // started from (Attendance → Open map), the same as at check-out.
+    if (!isValidCoordinate(dto.latitude, dto.longitude)) {
+      throw new BadRequestException(
+        'Your location is required to check in. Allow location access and try again.',
+      );
     }
     // Server timestamp — never trust client time.
     const today = new Date(todayDateString(now));

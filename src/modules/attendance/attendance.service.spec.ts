@@ -28,7 +28,7 @@ describe('AttendanceService check-in status', () => {
     );
 
     try {
-      await service.checkIn({}, {
+      await service.checkIn({ latitude: 12.97, longitude: 77.59 }, {
         id: 'employee-user-1',
         email: 'employee@example.test',
         role: Role.EMPLOYEE,
@@ -38,7 +38,11 @@ describe('AttendanceService check-in status', () => {
       });
 
       expect(prisma.attendance.create).toHaveBeenCalledWith(expect.objectContaining({
-        data: expect.objectContaining({ status: AttendanceStatus.PRESENT }),
+        data: expect.objectContaining({
+          status: AttendanceStatus.PRESENT,
+          checkInLatitude: 12.97,
+          checkInLongitude: 77.59,
+        }),
       }));
     } finally {
       jest.useRealTimers();
@@ -92,8 +96,24 @@ describe('AttendanceService check-in status', () => {
       },
     };
     try {
-      await serviceWith(prisma).checkIn({}, actor);
+      await serviceWith(prisma).checkIn({ latitude: 12.97, longitude: 77.59 }, actor);
       expect(prisma.attendance.create).toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['no location', {}],
+    ['only latitude', { latitude: 12.97 }],
+    ['out-of-range latitude', { latitude: 120, longitude: 77.59 }],
+  ])('requires a valid location to check in (%s)', async (_label, dto) => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-18T03:40:00.000Z')); // 09:10 IST, window open
+    const prisma = { attendance: { findUnique: jest.fn(), create: jest.fn() } };
+    try {
+      await expect(serviceWith(prisma).checkIn(dto as never, actor)).rejects.toThrow('location is required to check in');
+      expect(prisma.attendance.create).not.toHaveBeenCalled();
     } finally {
       jest.useRealTimers();
     }
