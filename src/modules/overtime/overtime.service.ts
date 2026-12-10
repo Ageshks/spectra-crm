@@ -58,6 +58,18 @@ const overtimeInclude = {
 
 /** Overtime can only be requested for time after 17:30 and before midnight. */
 const LATEST_OVERTIME_END_MINUTES = 23 * 60 + 59;
+/**
+ * Staff may submit overtime only inside this window on the day itself
+ * (17:15–17:45 local, inclusive of the 17:45 minute). Requests are therefore
+ * planned overtime, so their end time may lie in the future.
+ */
+export const OVERTIME_APPLY_START_MINUTES = 17 * 60 + 15;
+export const OVERTIME_APPLY_END_MINUTES = 17 * 60 + 45;
+const OVERTIME_APPLY_WINDOW_TEXT = '5:15 PM and 5:45 PM';
+const insideApplyWindow = (now: Date): boolean => {
+  const minute = minutesOfDayInTz(now);
+  return minute >= OVERTIME_APPLY_START_MINUTES && minute <= OVERTIME_APPLY_END_MINUTES;
+};
 /** Reminder goes out ten minutes before regular time ends (17:20). */
 const OVERTIME_REMINDER_LEAD_MINUTES = 10;
 type OvertimeOwner = { employeeId: string; managerId?: never } | { managerId: string; employeeId?: never };
@@ -146,14 +158,13 @@ export class OvertimeService {
 
     const now = new Date();
     const today = todayDateString(now);
-    const yesterday = todayDateString(addDays(now, -1));
     const isStaffRequest = actor.role === Role.EMPLOYEE || actor.role === Role.MANAGER;
     if (isStaffRequest) {
-      if (date !== today && date !== yesterday) {
-        throw new BadRequestException('Overtime can be requested for today or yesterday only');
+      if (date !== today) {
+        throw new BadRequestException(`Overtime can be requested for today only, between ${OVERTIME_APPLY_WINDOW_TEXT}`);
       }
-      if (date === today && minutesOfDayInTz(now) < WORKDAY_END_MINUTES) {
-        throw new BadRequestException('Overtime can be requested after regular working time ends at 5:30 PM');
+      if (!insideApplyWindow(now)) {
+        throw new BadRequestException(`Overtime can be requested only between ${OVERTIME_APPLY_WINDOW_TEXT}`);
       }
     }
 
@@ -176,7 +187,9 @@ export class OvertimeService {
     if (end > LATEST_OVERTIME_END_MINUTES) {
       throw new BadRequestException('Overtime must end before midnight');
     }
-    if (date === today && atLocalMinutes(localDay, end) > now) {
+    // Staff submit planned overtime inside the apply window, so only
+    // admin-recorded overtime has to lie in the past.
+    if (!isStaffRequest && date === today && atLocalMinutes(localDay, end) > now) {
       throw new BadRequestException('Overtime end time cannot be in the future');
     }
     const durationMinutes = end - start;
@@ -230,8 +243,8 @@ export class OvertimeService {
       where: { ...owner, date: new Date(`${today}T00:00:00.000Z`) },
     });
     const ongoingWork = await this.hasOvertimeWork(owner, now);
-    const eligibleAt = workdayEndOn(now);
-    const applicationDeadline = atLocalMinutes(addDays(now, 1), 24 * 60 - 1);
+    const eligibleAt = atLocalMinutes(now, OVERTIME_APPLY_START_MINUTES);
+    const applicationDeadline = atLocalMinutes(now, OVERTIME_APPLY_END_MINUTES + 1);
     const existing = attendance ? await this.prisma.overtime.findFirst({
       where: { attendanceId: attendance.id, status: { not: OvertimeStatus.REJECTED } },
       include: overtimeInclude,
@@ -247,7 +260,7 @@ export class OvertimeService {
       applicationDeadline,
       earliestStartTime: minutesToTime(WORKDAY_END_MINUTES),
       hasOngoingWork: ongoingWork,
-      canApply: !!attendance?.checkInTime && !existing && now >= eligibleAt && ongoingWork,
+      canApply: !!attendance?.checkInTime && !existing && insideApplyWindow(now) && ongoingWork,
       existingRequest: existing,
     };
   }
@@ -308,7 +321,7 @@ export class OvertimeService {
       await this.notifications.notify({
         userId,
         title: 'Overtime application reminder',
-        message: 'Regular working time ends in 10 minutes (5:30 PM) and you will be checked out automatically. If your work continues, submit an overtime request with your start and end time from Overtime in your staff profile.',
+        message: 'Regular working time ends in 10 minutes (5:30 PM) and you will be checked out automatically. If your work continues, submit an overtime request with your start and end time from Overtime in your staff profile before 5:45 PM.',
         type: NotificationType.OVERTIME_REMINDER,
         referenceType: 'overtime_reminder',
         referenceId: attendance.id,

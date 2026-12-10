@@ -75,7 +75,7 @@ async function at<T>(instant: string, fn: () => Promise<T>): Promise<T> {
 describe('OvertimeService', () => {
   it('records overtime from the submitted start and end time', async () => {
     const { service, prisma, actor } = setup(record);
-    await at('2026-11-12T14:00:00.000Z', () => // 19:30 IST
+    await at('2026-11-12T12:00:00.000Z', () => // 17:30 IST, inside the apply window
       service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:30', endTime: '19:15' }, actor));
     expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({
@@ -93,7 +93,7 @@ describe('OvertimeService', () => {
       id: 'manager-user-1', role: Role.MANAGER, managerId: 'manager-1', companyId,
       email: 'manager@example.test', isActive: true,
     };
-    await at('2026-11-12T13:00:00.000Z', () =>
+    await at('2026-11-12T12:10:00.000Z', () => // 17:40 IST
       service.request({ date: '2026-11-12', breakMinutes: 0, requestedMinutes: 45 }, actor));
     expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({
@@ -105,17 +105,49 @@ describe('OvertimeService', () => {
     }));
   });
 
-  it('rejects requests before 17:30', async () => {
+  it.each([
+    ['17:14 IST', '2026-11-12T11:44:00.000Z'],
+    ['17:46 IST', '2026-11-12T12:16:00.000Z'],
+    ['19:30 IST', '2026-11-12T14:00:00.000Z'],
+  ])('rejects staff requests outside 17:15–17:45 (%s)', async (_label, instant) => {
     const { service, prisma, actor } = setup(record);
-    await expect(at('2026-11-12T11:59:00.000Z', () =>
+    await expect(at(instant, () =>
       service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:30', endTime: '18:00' }, actor),
-    )).rejects.toBeInstanceOf(BadRequestException);
+    )).rejects.toThrow('between 5:15 PM and 5:45 PM');
     expect(prisma.overtime.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['17:15 IST', '2026-11-12T11:45:00.000Z'],
+    ['17:45 IST', '2026-11-12T12:15:59.000Z'],
+  ])('accepts planned overtime at the window edge (%s) with a future end time', async (_label, instant) => {
+    const { service, prisma, actor } = setup(record);
+    await at(instant, () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:30', endTime: '20:00' }, actor));
+    expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ startTime: '17:30:00', endTime: '20:00:00', durationMinutes: 150 }),
+    }));
+  });
+
+  it('rejects staff requests for yesterday', async () => {
+    const { service, prisma, actor } = setup(record);
+    await expect(at('2026-11-13T12:00:00.000Z', () => // next day, 17:30 IST
+      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:30', endTime: '18:00' }, actor),
+    )).rejects.toThrow('today only');
+    expect(prisma.overtime.create).not.toHaveBeenCalled();
+  });
+
+  it('reports canApply only inside the apply window', async () => {
+    const { service, actor } = setup(record);
+    const inside = await at('2026-11-12T12:00:00.000Z', () => service.eligibilityToday(actor)) as { canApply: boolean };
+    const after = await at('2026-11-12T12:16:00.000Z', () => service.eligibilityToday(actor)) as { canApply: boolean };
+    expect(inside.canApply).toBe(true);
+    expect(after.canApply).toBe(false);
   });
 
   it('rejects overtime that starts inside regular time', async () => {
     const { service, actor } = setup(record);
-    await expect(at('2026-11-12T14:00:00.000Z', () =>
+    await expect(at('2026-11-12T12:00:00.000Z', () =>
       service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:00', endTime: '18:00' }, actor),
     )).rejects.toThrow('5:30 PM');
   });
@@ -123,7 +155,7 @@ describe('OvertimeService', () => {
   it('rejects requests without in-progress or late-completed work', async () => {
     const { service, prisma, actor } = setup(record);
     prisma.workAssignment.findFirst.mockResolvedValue(null);
-    await expect(at('2026-11-12T14:00:00.000Z', () =>
+    await expect(at('2026-11-12T12:00:00.000Z', () =>
       service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:30', endTime: '18:30' }, actor),
     )).rejects.toThrow('work in progress');
   });
