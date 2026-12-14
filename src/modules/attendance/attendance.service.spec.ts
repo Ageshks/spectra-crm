@@ -119,6 +119,30 @@ describe('AttendanceService check-in status', () => {
     }
   });
 
+  it('closeAttendance forceStatus overrides the hours-based status', async () => {
+    const prisma = {
+      attendance: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({ id: 'a-1' }),
+      },
+    };
+    await serviceWith(prisma).closeAttendance(
+      { id: 'a-1', checkInTime: new Date('2026-11-18T03:30:00.000Z'), status: AttendanceStatus.PRESENT },
+      new Date('2026-11-18T12:00:00.000Z'), // full day 09:00–17:30
+      'company-1',
+      undefined,
+      AttendanceStatus.HALF_DAY,
+    );
+    expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: AttendanceStatus.HALF_DAY,
+        workingMinutes: 510,
+        checkOutLatitude: null,
+        checkOutLongitude: null,
+      }),
+    }));
+  });
+
   it('requires a location to check out', async () => {
     const prisma = { attendance: { findUnique: jest.fn() } };
     await expect(serviceWith(prisma).checkOut({}, actor)).rejects.toThrow('location is required');
@@ -146,9 +170,64 @@ describe('AttendanceService check-in status', () => {
         checkOutTime: new Date('2026-11-18T12:00:00.000Z'),
         checkOutLatitude: 12.5,
         checkOutLongitude: 75.1,
+        checkOutLocationSource: 'DEVICE',
+        checkOutLocationAt: new Date('2026-11-18T12:00:00.000Z'),
         workingMinutes: 505,
         status: AttendanceStatus.PRESENT,
       },
     });
+  });
+
+  it('uses the newest last known location for an automatic check-out', async () => {
+    const checkInTime = new Date('2026-11-18T03:35:00.000Z'); // 09:05 IST
+    const prisma = {
+      attendance: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn()
+          .mockResolvedValueOnce({
+            checkInTime,
+            checkInLatitude: 12.0,
+            checkInLongitude: 75.0,
+            lastLatitude: 12.3,
+            lastLongitude: 75.3,
+            lastLocationAt: new Date('2026-11-18T10:00:00.000Z'), // 15:30 IST
+            employee: { userId: 'employee-user-1' },
+            manager: null,
+          })
+          .mockResolvedValueOnce({ id: 'a-1' }),
+      },
+      serviceReportLocation: {
+        // A later report location wins over the app's last report.
+        findFirst: jest.fn().mockResolvedValue({
+          latitude: '12.400000',
+          longitude: '75.400000',
+          capturedAt: new Date('2026-11-18T11:00:00.000Z'), // 16:30 IST
+          recordedAt: new Date('2026-11-18T11:01:00.000Z'),
+        }),
+      },
+    };
+    await serviceWith(prisma).closeAttendance(
+      { id: 'a-1', checkInTime, status: AttendanceStatus.PRESENT },
+      new Date('2026-11-18T12:00:00.000Z'),
+      'company-1',
+    );
+    expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        checkOutLatitude: 12.4,
+        checkOutLongitude: 75.4,
+        checkOutLocationSource: 'LAST_KNOWN',
+        checkOutLocationAt: new Date('2026-11-18T11:00:00.000Z'),
+      }),
+    }));
+  });
+
+  it('stores the app location report on the open attendance', async () => {
+    const prisma = { attendance: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) } };
+    await expect(serviceWith(prisma).reportLocation({ latitude: 12.5, longitude: 75.1 }, actor))
+      .resolves.toEqual({ recorded: true });
+    expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ employeeId: 'employee-1', checkOutTime: null }),
+      data: expect.objectContaining({ lastLatitude: 12.5, lastLongitude: 75.1 }),
+    }));
   });
 });

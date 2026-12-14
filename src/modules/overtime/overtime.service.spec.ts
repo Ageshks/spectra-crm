@@ -160,7 +160,7 @@ describe('OvertimeService', () => {
     )).rejects.toThrow('work in progress');
   });
 
-  it('auto checks out open attendance at 17:30 of its day', async () => {
+  it('after 17:45 auto checks out unconfirmed attendance at 17:30 as HALF_DAY', async () => {
     const { service, prisma, attendance, notifications } = setup();
     prisma.attendance.findMany.mockResolvedValue([{
       id: 'attendance-1',
@@ -168,7 +168,7 @@ describe('OvertimeService', () => {
       status: 'PRESENT',
       employee: { userId: 'employee-user-1', companyId, assignments: [] },
     }]);
-    await at('2026-11-12T12:00:30.000Z', () => service.autoCheckoutAfterStandardShift());
+    await at('2026-11-12T12:16:30.000Z', () => service.autoCheckoutAfterStandardShift()); // 17:46 IST
     expect(prisma.attendance.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ checkOutTime: null, date: { lte: day } }),
     }));
@@ -176,17 +176,43 @@ describe('OvertimeService', () => {
       expect.objectContaining({ id: 'attendance-1' }),
       new Date('2026-11-12T12:00:00.000Z'),
       companyId,
+      undefined,
+      'HALF_DAY',
     );
     expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
       type: 'ATTENDANCE_AUTO_CHECKOUT',
+      message: expect.stringContaining('half day'),
     }));
   });
 
-  it('only closes earlier days before 17:30', async () => {
+  it.each([
+    ['10:30 IST', '2026-11-12T05:00:00.000Z'],
+    ['17:30 IST', '2026-11-12T12:00:30.000Z'],
+    ['17:45 IST', '2026-11-12T12:15:59.000Z'],
+  ])('leaves today open for confirmation until 17:45 (%s)', async (_label, instant) => {
     const { service, prisma } = setup();
-    await at('2026-11-12T10:00:00.000Z', () => service.autoCheckoutAfterStandardShift());
+    await at(instant, () => service.autoCheckoutAfterStandardShift());
     expect(prisma.attendance.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ date: { lt: day } }),
+    }));
+  });
+
+  it('at 17:30 asks everyone still checked in to confirm check-out', async () => {
+    const { service, prisma, notifications } = setup();
+    prisma.attendance.findMany.mockResolvedValue([
+      { id: 'attendance-1', employee: { userId: 'employee-user-1' }, manager: null },
+      { id: 'attendance-2', employee: null, manager: { userId: 'manager-user-1' } },
+    ]);
+    await at('2026-11-12T12:00:00.000Z', () => service.askToConfirmCheckout());
+    expect(prisma.attendance.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ date: day, checkOutTime: null }),
+    }));
+    expect(notifications.notify).toHaveBeenCalledTimes(2);
+    expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 'manager-user-1',
+      type: 'ATTENDANCE_REMINDER',
+      referenceType: 'attendance',
+      message: expect.stringContaining('5:45 PM'),
     }));
   });
 

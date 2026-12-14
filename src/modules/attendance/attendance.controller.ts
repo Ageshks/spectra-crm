@@ -32,6 +32,15 @@ export class AttendanceController {
     return this.attendance.checkOut(dto, user);
   }
 
+  @Post('location')
+  @HttpCode(200)
+  @Roles(Role.EMPLOYEE, Role.MANAGER)
+  @ApiOperation({ summary: 'Report the current location while checked in (used for automatic check-out)' })
+  @ResponseMessage('Location recorded')
+  reportLocation(@CurrentUser() user: AuthUser, @Body() dto: CheckInDto) {
+    return this.attendance.reportLocation(dto, user);
+  }
+
   @Get('today')
   @Roles(Role.EMPLOYEE, Role.MANAGER)
   @ApiOperation({ summary: "Today's attendance record for the current staff member" })

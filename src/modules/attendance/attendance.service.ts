@@ -209,8 +209,16 @@ export class AttendanceService {
     checkOutTime: Date,
     companyId: string | null | undefined,
     location?: { latitude?: number; longitude?: number },
+    /** Overrides the hours-based status (unconfirmed auto check-out → HALF_DAY). */
+    forceStatus?: AttendanceStatus,
   ): Promise<AttendanceRecord | null> {
     if (!record.checkInTime) return null;
+    // No device location (automatic check-out): fall back to the staff
+    // member's last known location that day so admins still see where they were.
+    const deviceLocation = isValidCoordinate(location?.latitude, location?.longitude)
+      ? { latitude: location!.latitude!, longitude: location!.longitude! }
+      : null;
+    const lastKnown = deviceLocation ? null : await this.lastKnownLocation(record.id);
     const cappedCheckOut = new Date(
       Math.min(checkOutTime.getTime(), workdayEndOn(record.checkInTime).getTime()),
     );
@@ -218,19 +226,90 @@ export class AttendanceService {
     const minHalfDay = await this.settings.getNumber(
       SETTING_KEYS.MIN_HALF_DAY_MINUTES, 240, companyId ?? undefined,
     );
-    const status = workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status;
+    const status = forceStatus
+      ?? (workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status);
     const closed = await this.prisma.attendance.updateMany({
       where: { id: record.id, checkOutTime: null },
       data: {
         checkOutTime: cappedCheckOut,
-        checkOutLatitude: location?.latitude ?? null,
-        checkOutLongitude: location?.longitude ?? null,
+        checkOutLatitude: deviceLocation?.latitude ?? lastKnown?.latitude ?? null,
+        checkOutLongitude: deviceLocation?.longitude ?? lastKnown?.longitude ?? null,
+        checkOutLocationSource: deviceLocation ? 'DEVICE' : lastKnown ? 'LAST_KNOWN' : null,
+        checkOutLocationAt: deviceLocation ? cappedCheckOut : lastKnown?.at ?? null,
         workingMinutes,
         status,
       },
     });
     if (closed.count === 0) return null;
     return this.prisma.attendance.findUnique({ where: { id: record.id }, include: attendanceInclude });
+  }
+
+  /**
+   * The newest location known for the staff member on this attendance day:
+   * the app's last foreground report, a service-report location they
+   * submitted after checking in, or (failing those) the check-in location.
+   */
+  async lastKnownLocation(
+    attendanceId: string,
+  ): Promise<{ latitude: number; longitude: number; at: Date } | null> {
+    const attendance = await this.prisma.attendance.findUnique({
+      where: { id: attendanceId },
+      select: {
+        checkInTime: true,
+        checkInLatitude: true,
+        checkInLongitude: true,
+        lastLatitude: true,
+        lastLongitude: true,
+        lastLocationAt: true,
+        employee: { select: { userId: true } },
+        manager: { select: { userId: true } },
+      },
+    });
+    if (!attendance?.checkInTime) return null;
+    const candidates: { latitude: number; longitude: number; at: Date }[] = [];
+    if (isValidCoordinate(attendance.lastLatitude ?? undefined, attendance.lastLongitude ?? undefined) && attendance.lastLocationAt) {
+      candidates.push({ latitude: attendance.lastLatitude!, longitude: attendance.lastLongitude!, at: attendance.lastLocationAt });
+    }
+    const userId = attendance.employee?.userId ?? attendance.manager?.userId;
+    if (userId) {
+      const reportLocation = await this.prisma.serviceReportLocation.findFirst({
+        where: {
+          submittedById: userId,
+          recordedAt: { gte: attendance.checkInTime, lte: workdayEndOn(attendance.checkInTime) },
+        },
+        orderBy: { recordedAt: 'desc' },
+        select: { latitude: true, longitude: true, capturedAt: true, recordedAt: true },
+      });
+      if (reportLocation) {
+        candidates.push({
+          latitude: Number(reportLocation.latitude),
+          longitude: Number(reportLocation.longitude),
+          at: reportLocation.capturedAt ?? reportLocation.recordedAt,
+        });
+      }
+    }
+    if (isValidCoordinate(attendance.checkInLatitude ?? undefined, attendance.checkInLongitude ?? undefined)) {
+      candidates.push({ latitude: attendance.checkInLatitude!, longitude: attendance.checkInLongitude!, at: attendance.checkInTime });
+    }
+    return candidates.sort((a, b) => b.at.getTime() - a.at.getTime())[0] ?? null;
+  }
+
+  /**
+   * Stores the app's current location for today's open attendance (sent
+   * while the app is in the foreground). Used as the check-out location if
+   * the staff member is checked out automatically.
+   */
+  async reportLocation(dto: CheckInDto, actor: AuthUser): Promise<{ recorded: boolean }> {
+    if (!isValidCoordinate(dto.latitude, dto.longitude)) {
+      throw new BadRequestException('Valid latitude and longitude are required');
+    }
+    const staff = await this.resolveStaff(actor);
+    const today = new Date(todayDateString(new Date()));
+    const updated = await this.prisma.attendance.updateMany({
+      where: { ...staff, date: today, checkInTime: { not: null }, checkOutTime: null },
+      data: { lastLatitude: dto.latitude, lastLongitude: dto.longitude, lastLocationAt: new Date() },
+    });
+    return { recorded: updated.count > 0 };
   }
 
   /** Whether check-in is open right now, plus the configured windows. */
@@ -338,7 +417,12 @@ export class AttendanceService {
         checkInLongitude: record?.checkInLongitude ?? null,
         checkOutLatitude: record?.checkOutLatitude ?? null,
         checkOutLongitude: record?.checkOutLongitude ?? null,
-        autoCheckedOut: !!record?.checkOutTime && record.checkOutLatitude == null,
+        autoCheckedOut: !!record?.checkOutTime && (
+          record.checkOutLocationSource === 'LAST_KNOWN' ||
+          (record.checkOutLocationSource == null && record.checkOutLatitude == null)
+        ),
+        checkOutLocationSource: record?.checkOutLocationSource ?? null,
+        checkOutLocationAt: record?.checkOutLocationAt ?? null,
         inProgress: open,
         pendingOvertimeMinutes: pending,
         overtimes: dayOvertimes,

@@ -985,6 +985,15 @@ model Attendance {
   checkInLongitude  Float?
   checkOutLatitude  Float?
   checkOutLongitude Float?
+  /// DEVICE: sent by the phone/browser at check-out. LAST_KNOWN: the staff
+  /// member's latest location that day, used for the automatic check-out.
+  checkOutLocationSource String?   @db.VarChar(20)
+  /// When the LAST_KNOWN check-out location was captured.
+  checkOutLocationAt     DateTime?
+  /// Latest location reported by the app while checked in (foreground only).
+  lastLatitude           Float?
+  lastLongitude          Float?
+  lastLocationAt         DateTime?
   workingMinutes    Int?
   status            AttendanceStatus @default(PRESENT)
   createdAt         DateTime         @default(now())

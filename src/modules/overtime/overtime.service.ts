@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { NotificationType, OvertimePaymentStatus, OvertimeStatus, Prisma, Role, WorkAssignmentStatus } from '@prisma/client';
+import { AttendanceStatus, NotificationType, OvertimePaymentStatus, OvertimeStatus, Prisma, Role, WorkAssignmentStatus } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
 import { AuditService } from '../../common/audit/audit.module';
 import { AuthUser } from '../../common/types/auth.types';
@@ -24,6 +24,7 @@ import {
 import { PrismaService } from '../../database/prisma.service';
 import {
   atLocalMinutes,
+  CHECKOUT_CONFIRM_DEADLINE_MINUTES,
   WORKDAY_END_MINUTES,
   workdayEndOn,
 } from '../attendance/attendance-policy';
@@ -321,7 +322,7 @@ export class OvertimeService {
       await this.notifications.notify({
         userId,
         title: 'Overtime application reminder',
-        message: 'Regular working time ends in 10 minutes (5:30 PM) and you will be checked out automatically. If your work continues, submit an overtime request with your start and end time from Overtime in your staff profile before 5:45 PM.',
+        message: 'Regular working time ends in 10 minutes (5:30 PM). Check out with location on between 5:30 and 5:45 PM, otherwise today is marked as a half day. If your work continues, also submit an overtime request with your start and end time from Overtime in your staff profile before 5:45 PM.',
         type: NotificationType.OVERTIME_REMINDER,
         referenceType: 'overtime_reminder',
         referenceId: attendance.id,
@@ -330,15 +331,47 @@ export class OvertimeService {
   }
 
   /**
-   * Checks out everyone still checked in once regular time ends (17:30).
-   * Runs every minute so it also closes any day left open (e.g. server
-   * downtime at 17:30); those are closed at their own day's 17:30.
+   * 17:30 — ask everyone still checked in to confirm check-out with location
+   * on by 17:45. The push opens the app's Attendance screen (ATTENDANCE_*).
+   */
+  @Cron('30 17 * * *', { name: 'attendance-confirm-checkout', timeZone: 'Asia/Kolkata' })
+  async askToConfirmCheckout(): Promise<void> {
+    const today = new Date(`${todayDateString(new Date())}T00:00:00.000Z`);
+    const attendances = await this.prisma.attendance.findMany({
+      where: {
+        OR: [{ employeeId: { not: null } }, { managerId: { not: null } }],
+        date: today,
+        checkInTime: { not: null },
+        checkOutTime: null,
+      },
+      select: { id: true, employee: { select: { userId: true } }, manager: { select: { userId: true } } },
+      take: 1000,
+    });
+    for (const attendance of attendances) {
+      const userId = attendance.employee?.userId ?? attendance.manager?.userId;
+      if (!userId) continue;
+      await this.notifications.notify({
+        userId,
+        title: 'Confirm your check-out',
+        message: 'Regular working time has ended. Turn on location and check out in the app before 5:45 PM to be marked present. If you have not checked out by 5:45 PM, today is marked as a half day.',
+        type: NotificationType.ATTENDANCE_REMINDER,
+        referenceType: 'attendance',
+        referenceId: attendance.id,
+      });
+    }
+  }
+
+  /**
+   * After the 17:45 confirmation deadline, checks out everyone still checked
+   * in at 17:30 without a location and marks the day HALF_DAY (they did not
+   * confirm check-out with location). Runs every minute so it also closes
+   * any day left open (e.g. server downtime); those are closed the same way.
    */
   @Cron('* * * * *', { name: 'attendance-workday-end-auto-checkout', timeZone: 'Asia/Kolkata' })
   async autoCheckoutAfterStandardShift(): Promise<void> {
     const now = new Date();
     const today = new Date(`${todayDateString(now)}T00:00:00.000Z`);
-    const dayOver = minutesOfDayInTz(now) >= WORKDAY_END_MINUTES;
+    const dayOver = minutesOfDayInTz(now) > CHECKOUT_CONFIRM_DEADLINE_MINUTES;
     const attendances = await this.prisma.attendance.findMany({
       where: {
         OR: [{ employeeId: { not: null } }, { managerId: { not: null } }],
@@ -379,17 +412,20 @@ export class OvertimeService {
         attendance,
         workdayEndOn(attendance.checkInTime),
         companyId,
+        undefined,
+        AttendanceStatus.HALF_DAY,
       );
       if (!closed || !userId) continue;
       const hasOngoingWork = attendance.employee
         ? attendance.employee.assignments.length > 0
         : (attendance.manager?.workOrders.length ?? 0) > 0;
+      const halfDay = 'You did not check out with location on by 5:45 PM, so you were checked out automatically at 5:30 PM and today is marked as a half day.';
       await this.notifications.notify({
         userId,
-        title: 'Attendance automatically checked out',
+        title: 'Auto checked out — half day',
         message: hasOngoingWork
-          ? 'You were checked out at 5:30 PM, the end of regular working time. Your work is still in progress — after you finish, submit an overtime request with your start and end time for approval.'
-          : 'You were checked out automatically at 5:30 PM, the end of regular working time.',
+          ? `${halfDay} Your work is still in progress — submit an overtime request for approval if you have not already.`
+          : halfDay,
         type: NotificationType.ATTENDANCE_AUTO_CHECKOUT,
         referenceType: hasOngoingWork ? 'overtime_reminder' : 'attendance',
         referenceId: attendance.id,

@@ -3,8 +3,10 @@
  *
  * * Check-in is only accepted inside the check-in windows:
  *   09:00–09:30 (morning) and 13:30–14:15 (afternoon).
- * * Regular working time is 09:00–17:30; open attendance is checked out
- *   automatically at 17:30.
+ * * Regular working time is 09:00–17:30. From 17:30 to 17:45 staff confirm
+ *   their check-out with location (recorded at 17:30, status by hours
+ *   worked). Anyone who has not checked out by 17:45 is checked out
+ *   automatically at 17:30 without a location and marked HALF_DAY.
  * * The daily requirement is 8 h 30 min. Approved overtime first covers any
  *   shortfall of that day; only the remainder counts as overtime.
  */
@@ -26,6 +28,8 @@ export const CHECK_IN_WINDOWS: readonly CheckInWindow[] = [
 export const WORKDAY_START_MINUTES = 9 * 60;
 export const WORKDAY_END_MINUTES = 17 * 60 + 30;
 export const REQUIRED_DAILY_MINUTES = WORKDAY_END_MINUTES - WORKDAY_START_MINUTES; // 510
+/** Last minute (17:45, inclusive) to confirm check-out with location. */
+export const CHECKOUT_CONFIRM_DEADLINE_MINUTES = 17 * 60 + 45;
 
 export const windowLabel = (window: CheckInWindow): string =>
   `${formatClock(window.start)}–${formatClock(window.end)}`;
