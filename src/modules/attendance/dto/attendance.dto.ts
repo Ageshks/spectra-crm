@@ -62,6 +62,11 @@ export class ListAttendanceDto extends PaginationDto {
   @IsOptional()
   @IsIn(Object.values(AttendanceStatus))
   status?: AttendanceStatus;
+
+  /** `true`: a manager's own records only, instead of the whole company's. */
+  @IsOptional()
+  @IsIn(['true'])
+  mine?: string;
 }
 
 export class MonthlyReportDto {

@@ -25,6 +25,10 @@ import { PrismaService } from '../../database/prisma.service';
 import {
   atLocalMinutes,
   CHECKOUT_CONFIRM_DEADLINE_MINUTES,
+  creditForAttendance,
+  formatClock,
+  formatDuration,
+  REQUIRED_DAILY_MINUTES,
   WORKDAY_END_MINUTES,
   workdayEndOn,
 } from '../attendance/attendance-policy';
@@ -55,7 +59,38 @@ const overtimeInclude = {
     },
   },
   approvedBy: { select: { id: true, firstName: true, lastName: true } },
+  attendance: { select: { checkInTime: true, checkOutTime: true, workingMinutes: true } },
 } satisfies Prisma.OvertimeInclude;
+
+type OvertimeRecord = Prisma.OvertimeGetPayload<{ include: typeof overtimeInclude }>;
+
+/**
+ * How this overtime is applied: it first makes up the hours missing from the
+ * 8 h 30 min day, and only the rest is overtime. For a pending request this
+ * is what approving it would give; rejected overtime counts for nothing.
+ */
+export const overtimeSplit = (
+  record: Pick<OvertimeRecord, 'attendance' | 'durationMinutes' | 'status'>,
+) => {
+  const minutes = record.status === OvertimeStatus.REJECTED ? 0 : record.durationMinutes;
+  const credit = creditForAttendance(record.attendance, minutes);
+  return {
+    requiredDailyMinutes: REQUIRED_DAILY_MINUTES,
+    shortfallMinutes: credit.shortfallMinutes,
+    overtimeUsedForShortfall: credit.overtimeUsedForShortfall,
+    netOvertimeMinutes: credit.netOvertimeMinutes,
+  };
+};
+
+const overtimeResponse = (record: OvertimeRecord) => ({ ...record, ...overtimeSplit(record) });
+
+/** e.g. "30m makes up the 8h 30m day and 1h 30m is overtime". */
+const splitText = (split: ReturnType<typeof overtimeSplit>): string => {
+  const day = `the ${formatDuration(split.requiredDailyMinutes)} day`;
+  if (split.overtimeUsedForShortfall === 0) return 'all of it is overtime';
+  if (split.netOvertimeMinutes === 0) return `all of it makes up ${day}`;
+  return `${formatDuration(split.overtimeUsedForShortfall)} makes up ${day} and ${formatDuration(split.netOvertimeMinutes)} is overtime`;
+};
 
 /** Overtime can only be requested for time after 17:30 and before midnight. */
 const LATEST_OVERTIME_END_MINUTES = 23 * 60 + 59;
@@ -133,18 +168,18 @@ export class OvertimeService {
   }
 
   /**
-   * Resolves the requested overtime span. Staff submit `startTime`/`endTime`
-   * (HH:mm, after 17:30); older app versions send only `requestedMinutes`,
-   * which is taken to start at 17:30.
+   * Resolves the requested overtime span. Overtime always starts at 17:30,
+   * when regular time ends; `startTime` is optional and checked by the
+   * caller. Older app versions send only `requestedMinutes`.
    */
   private overtimeSpan(dto: CreateOvertimeDto): { start: number; end: number } {
-    if (dto.startTime && dto.endTime) {
-      return { start: timeToMinutes(dto.startTime), end: timeToMinutes(dto.endTime) };
+    if (dto.endTime) {
+      return { start: dto.startTime ? timeToMinutes(dto.startTime) : WORKDAY_END_MINUTES, end: timeToMinutes(dto.endTime) };
     }
     if (dto.requestedMinutes) {
       return { start: WORKDAY_END_MINUTES, end: WORKDAY_END_MINUTES + dto.requestedMinutes };
     }
-    throw new BadRequestException('Provide the overtime start and end time');
+    throw new BadRequestException('Provide the overtime end time');
   }
 
   async request(dto: CreateOvertimeDto, actor: AuthUser): Promise<unknown> {
@@ -181,10 +216,10 @@ export class OvertimeService {
     }
 
     const { start, end } = this.overtimeSpan(dto);
-    if (start < WORKDAY_END_MINUTES) {
-      throw new BadRequestException('Overtime must start at or after 5:30 PM');
+    if (start !== WORKDAY_END_MINUTES) {
+      throw new BadRequestException('Overtime starts at 5:30 PM, when regular working time ends');
     }
-    if (end <= start) throw new BadRequestException('Overtime end time must be after the start time');
+    if (end <= start) throw new BadRequestException('Overtime end time must be after 5:30 PM');
     if (end > LATEST_OVERTIME_END_MINUTES) {
       throw new BadRequestException('Overtime must end before midnight');
     }
@@ -226,14 +261,14 @@ export class OvertimeService {
       [Role.ADMIN, Role.MANAGER],
       {
         title: 'Overtime approval needed',
-        message: `${staffName} requested ${Math.floor(durationMinutes / 60)}h ${durationMinutes % 60}m overtime on ${date} (${minutesToTime(start)}–${minutesToTime(end)}).`,
+        message: `${staffName} requested ${formatDuration(durationMinutes)} on ${date} (${formatClock(start)}–${formatClock(end)}). If approved, ${splitText(overtimeSplit(created))}.`,
         type: NotificationType.OVERTIME_REQUESTED,
         referenceType: 'overtime',
         referenceId: created.id,
       },
       [actor.id],
     );
-    return created;
+    return overtimeResponse(created);
   }
 
   async eligibilityToday(actor: AuthUser): Promise<unknown> {
@@ -250,6 +285,7 @@ export class OvertimeService {
       where: { attendanceId: attendance.id, status: { not: OvertimeStatus.REJECTED } },
       include: overtimeInclude,
     }) : null;
+    const shortfallMinutes = creditForAttendance(attendance, 0).shortfallMinutes;
     return {
       employeeId: owner.employeeId ?? null,
       managerId: owner.managerId ?? null,
@@ -262,7 +298,9 @@ export class OvertimeService {
       earliestStartTime: minutesToTime(WORKDAY_END_MINUTES),
       hasOngoingWork: ongoingWork,
       canApply: !!attendance?.checkInTime && !existing && insideApplyWindow(now) && ongoingWork,
-      existingRequest: existing,
+      requiredDailyMinutes: REQUIRED_DAILY_MINUTES,
+      shortfallMinutes,
+      existingRequest: existing ? overtimeResponse(existing) : null,
     };
   }
 
@@ -322,7 +360,7 @@ export class OvertimeService {
       await this.notifications.notify({
         userId,
         title: 'Overtime application reminder',
-        message: 'Regular working time ends in 10 minutes (5:30 PM). Check out with location on between 5:30 and 5:45 PM, otherwise today is marked as a half day. If your work continues, also submit an overtime request with your start and end time from Overtime in your staff profile before 5:45 PM.',
+        message: 'Regular working time ends in 10 minutes (5:30 PM). Check out with location on between 5:30 and 5:45 PM, otherwise today is marked as a half day. If your work continues, also apply from Overtime in your staff profile before 5:45 PM. Overtime starts at 5:30 PM once approved, and first makes up any hours you are short of 8h 30m.',
         type: NotificationType.OVERTIME_REMINDER,
         referenceType: 'overtime_reminder',
         referenceId: attendance.id,
@@ -424,7 +462,7 @@ export class OvertimeService {
         userId,
         title: 'Auto checked out — half day',
         message: hasOngoingWork
-          ? `${halfDay} Your work is still in progress — submit an overtime request for approval if you have not already.`
+          ? `${halfDay} Your work is still in progress. Time after 5:30 PM counts only if you applied for overtime by 5:45 PM and it is approved.`
           : halfDay,
         type: NotificationType.ATTENDANCE_AUTO_CHECKOUT,
         referenceType: hasOngoingWork ? 'overtime_reminder' : 'attendance',
@@ -446,6 +484,8 @@ export class OvertimeService {
     }
     if (actor.role === Role.EMPLOYEE) {
       and.push({ employeeId: await this.attendance.resolveEmployeeId(actor) });
+    } else if (query.mine && actor.role === Role.MANAGER) {
+      and.push({ managerId: await this.attendance.resolveManagerId(actor) });
     } else if (query.employeeId) {
       and.push({ employeeId: query.employeeId });
     }
@@ -470,7 +510,7 @@ export class OvertimeService {
       }),
       this.prisma.overtime.count({ where }),
     ]);
-    return paginated(items, page, limit, total);
+    return paginated(items.map(overtimeResponse), page, limit, total);
   }
 
   async getById(id: string, actor: AuthUser): Promise<unknown> {
@@ -483,7 +523,7 @@ export class OvertimeService {
       }
     }
     this.assertCompany(record, actor);
-    return record;
+    return overtimeResponse(record);
   }
 
   async decide(id: string, dto: OvertimeDecisionDto, actor: AuthUser): Promise<unknown> {
@@ -509,11 +549,13 @@ export class OvertimeService {
     if (staffUserId) await this.notifications.notify({
       userId: staffUserId,
       title: `Overtime ${dto.decision.toLowerCase()}`,
-      message: `Your overtime of ${record.durationMinutes} minutes on ${todayDateString(record.date)} was ${dto.decision.toLowerCase()}`,
+      message: dto.decision === OvertimeStatus.APPROVED
+        ? `Your overtime on ${todayDateString(record.date)} from 5:30 PM (${formatDuration(record.durationMinutes)}) was approved: ${splitText(overtimeSplit(updated))}.`
+        : `Your overtime on ${todayDateString(record.date)} (${formatDuration(record.durationMinutes)}) was rejected. Time after 5:30 PM will not be counted.`,
       type: NotificationType.OVERTIME_DECISION,
       referenceType: 'overtime', referenceId: id,
     });
-    return updated;
+    return overtimeResponse(updated);
   }
 
   async recordPayment(
@@ -567,7 +609,7 @@ export class OvertimeService {
       referenceType: 'overtime',
       referenceId: id,
     });
-    return updated;
+    return overtimeResponse(updated);
   }
 
   private assertCompany(

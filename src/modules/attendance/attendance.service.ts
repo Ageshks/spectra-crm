@@ -30,7 +30,7 @@ import {
   activeCheckInWindow,
   CHECK_IN_WINDOWS_TEXT,
   checkInStatus,
-  computeDailyCredit,
+  creditForAttendance,
   REQUIRED_DAILY_MINUTES,
   regularMinutesBetween,
   workdayEndOn,
@@ -53,22 +53,42 @@ export const attendanceInclude = {
       user: { select: { id: true, firstName: true, lastName: true } },
     },
   },
+  overtimes: { select: { durationMinutes: true, status: true } },
 } satisfies Prisma.AttendanceInclude;
 
 type AttendanceRecord = Prisma.AttendanceGetPayload<{ include: typeof attendanceInclude }>;
-type AttendanceResponse = AttendanceRecord & {
+type AttendanceResponse = Omit<AttendanceRecord, 'overtimes'> & {
   employeeName: string | null;
   employeeNo: string | null;
+  approvedOvertimeMinutes: number;
+  pendingOvertimeMinutes: number;
+  /** Approved overtime that made up the 8 h 30 min day. */
+  overtimeUsedForShortfall: number;
+  /** Approved overtime left after the 8 h 30 min day is made up. */
+  netOvertimeMinutes: number;
 };
+
+const overtimeMinutes = (
+  overtimes: { durationMinutes: number; status: OvertimeStatus }[],
+  status: OvertimeStatus,
+): number => overtimes
+  .filter((overtime) => overtime.status === status)
+  .reduce((sum, overtime) => sum + overtime.durationMinutes, 0);
 
 const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse | null => {
   if (!record) return null;
   const user = record.employee?.user ?? record.manager?.user;
   const employeeName = user ? `${user.firstName} ${user.lastName}`.trim() : null;
+  const { overtimes = [], ...attendance } = record;
+  const credit = creditForAttendance(attendance, overtimeMinutes(overtimes, OvertimeStatus.APPROVED));
   return {
-    ...record,
+    ...attendance,
     employeeName,
     employeeNo: record.employee?.employeeNo ?? null,
+    approvedOvertimeMinutes: credit.approvedOvertimeMinutes,
+    pendingOvertimeMinutes: overtimeMinutes(overtimes, OvertimeStatus.PENDING),
+    overtimeUsedForShortfall: credit.overtimeUsedForShortfall,
+    netOvertimeMinutes: credit.netOvertimeMinutes,
   };
 };
 
@@ -385,18 +405,15 @@ export class AttendanceService {
     const days = [...keys].sort().map((date) => {
       const record = recordByDay.get(date);
       const dayOvertimes = overtimeByDay.get(date) ?? [];
-      const approved = dayOvertimes
-        .filter((o) => o.status === OvertimeStatus.APPROVED)
-        .reduce((sum, o) => sum + o.durationMinutes, 0);
-      const pending = dayOvertimes
-        .filter((o) => o.status === OvertimeStatus.PENDING)
-        .reduce((sum, o) => sum + o.durationMinutes, 0);
-      const regular = record?.workingMinutes ?? 0;
+      const approved = overtimeMinutes(dayOvertimes, OvertimeStatus.APPROVED);
+      const pending = overtimeMinutes(dayOvertimes, OvertimeStatus.PENDING);
       const worked = !!record?.checkInTime;
-      // Leave / absence days are not expected to meet the daily requirement.
-      const credit = worked
-        ? computeDailyCredit(regular, approved)
-        : { ...computeDailyCredit(REQUIRED_DAILY_MINUTES, approved), regularMinutes: 0, creditedMinutes: approved };
+      // Today's shortfall is not final until the day ends.
+      const open = worked && !record?.checkOutTime;
+      const split = creditForAttendance(record, approved);
+      // An open day is split against its projected hours, but hours that have
+      // not been worked yet are not reported as worked.
+      const credit = open ? { ...split, regularMinutes: 0, creditedMinutes: approved } : split;
       if (worked) totals.daysPresent += 1;
       totals.regularMinutes += credit.regularMinutes;
       totals.approvedOvertimeMinutes += credit.approvedOvertimeMinutes;
@@ -404,8 +421,6 @@ export class AttendanceService {
       totals.overtimeUsedForShortfall += credit.overtimeUsedForShortfall;
       totals.netOvertimeMinutes += credit.netOvertimeMinutes;
       totals.creditedMinutes += credit.creditedMinutes;
-      // Today's shortfall is not final until the day ends.
-      const open = !!record?.checkInTime && !record.checkOutTime;
       if (worked && !open) totals.remainingShortfallMinutes += credit.remainingShortfallMinutes;
       return {
         date,
@@ -509,6 +524,8 @@ export class AttendanceService {
     const { skip, take, page, limit, sortBy, sortOrder } = normalizePagination(query);
     const and: Prisma.AttendanceWhereInput[] = [];
     if (actor.role === Role.EMPLOYEE) {
+      and.push(await this.resolveStaff(actor));
+    } else if (query.mine && actor.role === Role.MANAGER) {
       and.push(await this.resolveStaff(actor));
     } else if (actor.role === Role.MANAGER) {
       const manager = await this.resolveStaff(actor);

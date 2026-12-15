@@ -22,12 +22,12 @@ export class CreateOvertimeDto {
   @MaxLength(1000)
   reason?: string;
 
-  /** Overtime start, HH:mm in local time; must be 17:30 or later. */
+  /** Overtime always starts at 17:30; optional, and no other value is accepted. */
   @IsOptional()
   @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'startTime must be HH:mm' })
   startTime?: string;
 
-  /** Overtime end, HH:mm in local time; after startTime and before midnight. */
+  /** Overtime end, HH:mm in local time; after 17:30 and before midnight. */
   @IsOptional()
   @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'endTime must be HH:mm' })
   endTime?: string;
@@ -78,4 +78,9 @@ export class ListOvertimeDto extends PaginationDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  /** `true`: a manager's own records only, instead of the whole company's. */
+  @IsOptional()
+  @IsIn(['true'])
+  mine?: string;
 }

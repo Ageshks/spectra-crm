@@ -15,6 +15,7 @@ import { ListBookingsDto } from '../bookings/dto/bookings.dto';
 import { ListWorkOrdersDto } from '../work-orders/dto/work-orders.dto';
 import { ListAttendanceDto } from '../attendance/dto/attendance.dto';
 import { ListOvertimeDto } from '../overtime/dto/overtime.dto';
+import { overtimeSplit } from '../overtime/overtime.service';
 import { ListLeaveDto } from '../leave/dto/leave.dto';
 import { ListServiceReportsDto } from '../service-reports/dto/service-reports.dto';
 import { ListEnquiriesDto } from '../enquiries/dto/enquiries.dto';
@@ -385,6 +386,7 @@ export class ExportBuilderService {
       include: {
         employee: { include: { user: { select: { firstName: true, lastName: true } } } },
         manager: { include: { user: { select: { firstName: true, lastName: true } } } },
+        attendance: { select: { checkInTime: true, checkOutTime: true, workingMinutes: true } },
       },
     });
     const columns: ColumnDef[] = [
@@ -393,6 +395,8 @@ export class ExportBuilderService {
       { key: 'startTime', header: 'Start Time' },
       { key: 'endTime', header: 'End Time' },
       { key: 'durationMinutes', header: 'Duration (min)' },
+      { key: 'overtimeUsedForShortfall', header: 'Makes Up Short Hours (min)' },
+      { key: 'netOvertimeMinutes', header: 'Net Overtime (min)' },
       { key: 'reason', header: 'Reason' },
       { key: 'status', header: 'Status' },
       { key: 'paymentAmount', header: 'Payment Amount' },
@@ -406,6 +410,7 @@ export class ExportBuilderService {
       startTime: o.startTime,
       endTime: o.endTime,
       durationMinutes: o.durationMinutes,
+      ...overtimeSplit(o),
       reason: o.reason ?? '',
       status: o.status,
       paymentAmount: o.paymentAmount != null ? Number(o.paymentAmount) : '',

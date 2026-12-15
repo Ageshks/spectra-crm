@@ -125,3 +125,43 @@ export const regularMinutesBetween = (checkIn: Date, checkOut: Date): number => 
   const end = Math.min(checkOut.getTime(), workdayEndOn(checkIn).getTime());
   return Math.max(0, Math.floor((end - start) / 60_000));
 };
+
+export interface CreditableAttendance {
+  checkInTime: Date | null;
+  checkOutTime: Date | null;
+  workingMinutes: number | null;
+}
+
+/**
+ * Splits a day's approved overtime into the part that makes up the
+ * 8 h 30 min day and the part that is real overtime. This is the single
+ * place the split is made, so every screen shows the same figures.
+ *
+ * While the day is still open the regular time is projected to 17:30 (the
+ * moment the shift closes). Days without a check-in (leave, absence) are not
+ * expected to meet the requirement, so nothing is deducted for them.
+ */
+export const creditForAttendance = (
+  attendance: CreditableAttendance | null | undefined,
+  approvedOvertimeMinutes: number,
+): DailyCredit => {
+  if (!attendance?.checkInTime) {
+    return {
+      ...computeDailyCredit(REQUIRED_DAILY_MINUTES, approvedOvertimeMinutes),
+      regularMinutes: 0,
+      creditedMinutes: Math.max(0, approvedOvertimeMinutes),
+    };
+  }
+  const regular = attendance.checkOutTime
+    ? attendance.workingMinutes ?? regularMinutesBetween(attendance.checkInTime, attendance.checkOutTime)
+    : regularMinutesBetween(attendance.checkInTime, workdayEndOn(attendance.checkInTime));
+  return computeDailyCredit(regular, approvedOvertimeMinutes);
+};
+
+/** Hours and minutes for messages, e.g. 1h 30m. */
+export const formatDuration = (minutes: number): string => {
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  if (hours === 0) return `${mins}m`;
+  return mins === 0 ? `${hours}h` : `${hours}h ${mins}m`;
+};

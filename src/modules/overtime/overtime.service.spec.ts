@@ -22,9 +22,14 @@ function setup(attendanceRecord: Record<string, unknown> | null = null) {
     },
     overtime: {
       findFirst: jest.fn().mockResolvedValue(null),
+      findUnique: jest.fn(),
+      update: jest.fn(),
+      findMany: jest.fn(),
+      count: jest.fn().mockResolvedValue(1),
       create: jest.fn().mockResolvedValue({ id: 'overtime-1', employee: { user: { firstName: 'Asha', lastName: 'K' } } }),
     },
     notification: { findFirst: jest.fn().mockResolvedValue(null) },
+    $transaction: jest.fn((queries: Promise<unknown>[]) => Promise.all(queries)),
   };
   const attendance = {
     resolveEmployeeId: jest.fn().mockResolvedValue(employeeId),
@@ -227,6 +232,56 @@ describe('OvertimeService', () => {
       userId: 'employee-user-1',
       type: 'OVERTIME_REMINDER',
       referenceId: 'attendance-1',
+    }));
+  });
+
+  it('defaults the start to 17:30 and rejects any other start time', async () => {
+    const { service, prisma, actor } = setup(record);
+    await at('2026-11-12T12:00:00.000Z', () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, endTime: '19:30' }, actor));
+    expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ startTime: '17:30:00', durationMinutes: 120 }),
+    }));
+    await expect(at('2026-11-12T12:00:00.000Z', () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '18:00', endTime: '19:30' }, actor),
+    )).rejects.toThrow('starts at 5:30 PM');
+  });
+
+  // Checked in at 10:00 IST → 7 h 30 min worked, 1 h short.
+  const shortDay = {
+    id: 'ot-1', date: day, durationMinutes: 150, status: 'PENDING',
+    employee: { companyId, user: { id: 'employee-user-1' } },
+    attendance: {
+      checkInTime: new Date('2026-11-12T04:30:00.000Z'),
+      checkOutTime: new Date('2026-11-12T12:00:00.000Z'),
+      workingMinutes: 450,
+    },
+  };
+
+  it('tells staff how approved overtime is split', async () => {
+    const { service, prisma, notifications, actor } = setup();
+    prisma.overtime.findUnique.mockResolvedValue(shortDay as never);
+    prisma.overtime.update.mockResolvedValue({ ...shortDay, status: 'APPROVED' } as never);
+    const result = await service.decide('ot-1', { decision: 'APPROVED' }, { ...actor, role: Role.ADMIN });
+    expect(result).toMatchObject({ shortfallMinutes: 60, overtimeUsedForShortfall: 60, netOvertimeMinutes: 90 });
+    expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining('1h makes up the 8h 30m day and 1h 30m is overtime'),
+    }));
+  });
+
+  it('counts nothing for rejected overtime', async () => {
+    const { service, prisma, actor } = setup();
+    prisma.overtime.findUnique.mockResolvedValue({ ...shortDay, status: 'REJECTED' } as never);
+    expect(await service.getById('ot-1', { ...actor, role: Role.ADMIN }))
+      .toMatchObject({ overtimeUsedForShortfall: 0, netOvertimeMinutes: 0 });
+  });
+
+  it('lists only a manager\'s own overtime when mine is set', async () => {
+    const { service, prisma, actor } = setup();
+    prisma.overtime.findMany.mockResolvedValue([shortDay] as never);
+    await service.list({ mine: 'true' } as never, { ...actor, role: Role.MANAGER });
+    expect(prisma.overtime.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ AND: expect.arrayContaining([{ managerId: 'manager-1' }]) }),
     }));
   });
 });
