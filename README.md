@@ -246,7 +246,7 @@ When creating an employee, pass the selected `designationId` to `POST /api/v1/em
 Operational flow: converting an enquiry creates a booking only. After confirming/scheduling it, create a work order, assign the manager, then assign one or more employees. Managers and admins can transfer an active assignment directly with `/api/v1/work-transfers/reassign`.
 
 ### Service reports — `/api/v1/service-reports`
-- `POST /api/v1/service-reports` — EMPLOYEE, create for assigned COMPLETED work
+- `POST /api/v1/service-reports` — EMPLOYEE, create after finishing their own part. Teammates who never started are taken off the job; a teammate with work in progress still blocks the report
 - `GET /api/v1/service-reports` — Bearer, list (customers see their approved reports only; suitable for a standalone reports section)
 - `GET /api/v1/service-reports/:id` — Bearer, get (customer ownership enforced; approved reports only)
 - `PATCH /api/v1/service-reports/:id` — EMPLOYEE, edit DRAFT/CORRECTION_REQUIRED

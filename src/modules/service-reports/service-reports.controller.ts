@@ -35,7 +35,7 @@ export class ServiceReportsController {
 
   @Post()
   @Roles(Role.EMPLOYEE)
-  @ApiOperation({ summary: 'Employee creates a report for assigned COMPLETED field work' })
+  @ApiOperation({ summary: 'Employee creates a report after finishing their part; teammates who never started are taken off the job' })
   @ResponseMessage('Service report created')
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateServiceReportDto) {
     return this.reports.create(dto, user);

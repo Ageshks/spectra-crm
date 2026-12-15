@@ -15,6 +15,7 @@ import {
   Prisma,
   Role,
   ServiceReportStatus,
+  WorkAssignmentStatus,
   WorkOrderStatus,
 } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.module';
@@ -248,23 +249,131 @@ export class ServiceReportsService {
     };
   }
 
+  /**
+   * Closes the field work when the reporting technician has finished but a
+   * teammate never started, so an untouched assignment cannot block the report
+   * forever. Teammates who never started are taken off the job; anyone in the
+   * middle of the work still blocks the report.
+   */
+  private async finishFieldWork(
+    workOrder: { id: string; workOrderNumber: string; customerId: string },
+    employeeId: string,
+    actor: AuthUser,
+  ): Promise<void> {
+    const removed = await this.prisma.$transaction(async (tx) => {
+      const assignments = await tx.workAssignment.findMany({
+        where: { workOrderId: workOrder.id },
+        select: {
+          id: true,
+          employeeId: true,
+          status: true,
+          employee: { select: { user: { select: { id: true, firstName: true, lastName: true } } } },
+        },
+      });
+      const finished = assignments.some(
+        (a) => a.employeeId === employeeId && a.status === WorkAssignmentStatus.COMPLETED,
+      );
+      if (!finished) {
+        throw new BadRequestException('Complete your work on this job before creating the service report');
+      }
+      const working = assignments.filter((a) => a.status === WorkAssignmentStatus.IN_PROGRESS);
+      if (working.length) {
+        const names = working
+          .map((a) => `${a.employee.user.firstName} ${a.employee.user.lastName}`.trim())
+          .join(', ');
+        throw new BadRequestException(
+          `${names} started this job but has not completed it yet. The report can be submitted after that.`,
+        );
+      }
+
+      const notStarted = assignments.filter(
+        (a) =>
+          a.status === WorkAssignmentStatus.ASSIGNED || a.status === WorkAssignmentStatus.ACCEPTED,
+      );
+      if (notStarted.length) {
+        const cancelled = await tx.workAssignment.updateMany({
+          where: {
+            id: { in: notStarted.map((a) => a.id) },
+            status: { in: [WorkAssignmentStatus.ASSIGNED, WorkAssignmentStatus.ACCEPTED] },
+          },
+          data: { status: WorkAssignmentStatus.CANCELLED },
+        });
+        // Someone started between the read and the update: roll everything back.
+        if (cancelled.count !== notStarted.length) {
+          throw new BadRequestException('A teammate just updated this job. Please try again.');
+        }
+      }
+      await this.statusService.applyWithExisting(
+        workOrder.id,
+        WorkOrderStatus.IN_PROGRESS,
+        WorkOrderStatus.COMPLETED,
+        { actorId: actor.id, note: 'Field work closed when the service report was created' },
+        tx,
+      );
+      return notStarted;
+    });
+
+    for (const assignment of removed) {
+      await this.audit.log({
+        action: 'CANCEL_ASSIGNMENT',
+        module: 'service-reports',
+        entity: 'WorkAssignment',
+        entityId: assignment.id,
+        userId: actor.id,
+        oldValues: { status: assignment.status },
+        newValues: {
+          status: WorkAssignmentStatus.CANCELLED,
+          note: 'Not started when the service report was created',
+        },
+      });
+    }
+    await this.notifications.notifyMany(
+      removed.map((assignment) => ({
+        userId: assignment.employee.user.id,
+        title: 'Job finished by your team',
+        message: `${workOrder.workOrderNumber} was finished before you started it, so it has been removed from your jobs.`,
+        type: NotificationType.WORK_STATUS_UPDATED,
+        referenceType: 'workOrder',
+        referenceId: workOrder.id,
+      })),
+    );
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: workOrder.customerId },
+      select: { userId: true },
+    });
+    if (customer?.userId) {
+      await this.notifications.notify({
+        userId: customer.userId,
+        title: 'Field work finished',
+        message: `Field work for ${workOrder.workOrderNumber} is finished. The service report must be reviewed before the booking is complete.`,
+        type: NotificationType.SERVICE_COMPLETED,
+        referenceType: 'workOrder',
+        referenceId: workOrder.id,
+      });
+    }
+  }
+
   async create(dto: CreateServiceReportDto, actor: AuthUser): Promise<unknown> {
     const employeeId = await this.requireAssignedEmployee(dto.workOrderId, actor);
     const workOrder = await this.prisma.workOrder.findUnique({ where: { id: dto.workOrderId } });
     if (!workOrder) throw new NotFoundException('Work order not found');
     if (workOrder.companyId !== actor.companyId) throw new ForbiddenException('Work order is outside your company');
     if (
+      workOrder.status !== WorkOrderStatus.IN_PROGRESS &&
       workOrder.status !== WorkOrderStatus.COMPLETED &&
       workOrder.status !== WorkOrderStatus.UNDER_REVIEW &&
       workOrder.status !== WorkOrderStatus.CORRECTION_REQUIRED
     ) {
-      throw new BadRequestException('A service report requires COMPLETED field work');
+      throw new BadRequestException('Finish the field work before creating the service report');
     }
     const existing = await this.prisma.serviceReport.findUnique({
       where: { workOrderId: workOrder.id },
     });
     if (existing) {
       throw new BadRequestException(`Report ${existing.reportNumber} already exists for this work order`);
+    }
+    if (workOrder.status === WorkOrderStatus.IN_PROGRESS) {
+      await this.finishFieldWork(workOrder, employeeId, actor);
     }
 
     const reportNumber = await this.sequences.next('REPORT');

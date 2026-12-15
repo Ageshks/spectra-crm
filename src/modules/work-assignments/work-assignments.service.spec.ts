@@ -157,7 +157,7 @@ describe('WorkAssignmentsService mobile contracts', () => {
       workOrder: { id: 'work-order-1' },
     });
     expect(prisma.workAssignment.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: expect.objectContaining({ AND: [{ employeeId: actor.employeeId }, { workOrder: { companyId: actor.companyId } }] }) }),
+      expect.objectContaining({ where: expect.objectContaining({ AND: [{ employeeId: actor.employeeId }, { status: { not: 'CANCELLED' } }, { workOrder: { companyId: actor.companyId } }] }) }),
     );
   });
 

@@ -203,6 +203,8 @@ export class WorkAssignmentsService {
     if (actor.role === Role.EMPLOYEE) {
       if (!actor.employeeId) throw new ForbiddenException('Employee profile not found');
       and.push({ employeeId: actor.employeeId });
+      // Work they were taken off is no longer theirs; the staff app would show it as new.
+      if (!query.status) and.push({ status: { not: WorkAssignmentStatus.CANCELLED } });
     }
     if (actor.role !== Role.SUPER_ADMIN) and.push({ workOrder: { companyId: actor.companyId ?? '__none__' } });
 
