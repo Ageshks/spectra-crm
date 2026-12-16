@@ -321,6 +321,8 @@ export class ExportBuilderService {
       { key: 'status', header: 'Status' },
       { key: 'checkInLatitude', header: 'Check In Latitude' },
       { key: 'checkInLongitude', header: 'Check In Longitude' },
+      { key: 'checkOutLatitude', header: 'Check Out Latitude' },
+      { key: 'checkOutLongitude', header: 'Check Out Longitude' },
     ];
     const rows = items.map((a) => ({
       date: a.date ? a.date.toISOString().slice(0, 10) : '',
@@ -335,6 +337,8 @@ export class ExportBuilderService {
       status: a.status,
       checkInLatitude: a.checkInLatitude ?? '',
       checkInLongitude: a.checkInLongitude ?? '',
+      checkOutLatitude: a.checkOutLatitude ?? '',
+      checkOutLongitude: a.checkOutLongitude ?? '',
     }));
     return { columns, rows };
   }
@@ -395,6 +399,7 @@ export class ExportBuilderService {
       { key: 'startTime', header: 'Start Time' },
       { key: 'endTime', header: 'End Time' },
       { key: 'durationMinutes', header: 'Duration (min)' },
+      { key: 'workedMinutes', header: 'Worked (min)' },
       { key: 'overtimeUsedForShortfall', header: 'Makes Up Short Hours (min)' },
       { key: 'netOvertimeMinutes', header: 'Net Overtime (min)' },
       { key: 'reason', header: 'Reason' },
@@ -410,6 +415,7 @@ export class ExportBuilderService {
       startTime: o.startTime,
       endTime: o.endTime,
       durationMinutes: o.durationMinutes,
+      workedMinutes: o.workedMinutes ?? '',
       ...overtimeSplit(o),
       reason: o.reason ?? '',
       status: o.status,

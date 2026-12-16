@@ -119,30 +119,6 @@ describe('AttendanceService check-in status', () => {
     }
   });
 
-  it('closeAttendance forceStatus overrides the hours-based status', async () => {
-    const prisma = {
-      attendance: {
-        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-        findUnique: jest.fn().mockResolvedValue({ id: 'a-1' }),
-      },
-    };
-    await serviceWith(prisma).closeAttendance(
-      { id: 'a-1', checkInTime: new Date('2026-11-18T03:30:00.000Z'), status: AttendanceStatus.PRESENT },
-      new Date('2026-11-18T12:00:00.000Z'), // full day 09:00–17:30
-      'company-1',
-      undefined,
-      AttendanceStatus.HALF_DAY,
-    );
-    expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        status: AttendanceStatus.HALF_DAY,
-        workingMinutes: 510,
-        checkOutLatitude: null,
-        checkOutLongitude: null,
-      }),
-    }));
-  });
-
   it('requires a location to check out', async () => {
     const prisma = { attendance: { findUnique: jest.fn() } };
     await expect(serviceWith(prisma).checkOut({}, actor)).rejects.toThrow('location is required');
@@ -152,6 +128,7 @@ describe('AttendanceService check-in status', () => {
   it('counts only regular time up to 17:30 and stores the check-out location', async () => {
     const checkInTime = new Date('2026-11-18T03:35:00.000Z'); // 09:05 IST
     const prisma = {
+      overtime: { findFirst: jest.fn().mockResolvedValue(null) },
       attendance: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         findUnique: jest.fn().mockResolvedValue({ id: 'a-1' }),
@@ -181,6 +158,7 @@ describe('AttendanceService check-in status', () => {
   it('uses the newest last known location for an automatic check-out', async () => {
     const checkInTime = new Date('2026-11-18T03:35:00.000Z'); // 09:05 IST
     const prisma = {
+      overtime: { findFirst: jest.fn().mockResolvedValue(null) },
       attendance: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         findUnique: jest.fn()
@@ -229,5 +207,74 @@ describe('AttendanceService check-in status', () => {
       where: expect.objectContaining({ employeeId: 'employee-1', checkOutTime: null }),
       data: expect.objectContaining({ lastLatitude: 12.5, lastLongitude: 75.1 }),
     }));
+  });
+
+  describe('with overtime', () => {
+    const checkInTime = new Date('2026-11-18T03:30:00.000Z'); // 09:00 IST
+    const setup = (status: string, overtimeStatus = 'APPROVED') => {
+      const open = {
+        id: 'a-1', checkInTime, checkOutTime: null, status,
+        overtimes: [{ durationMinutes: 120, workedMinutes: null, status: overtimeStatus, endTime: '19:30:00', approvedAt: null }],
+      };
+      const prisma = {
+        overtime: {
+          findFirst: jest.fn(async () => (overtimeStatus === 'REJECTED' ? null : { id: 'ot-1', durationMinutes: 120 })),
+          update: jest.fn(async () => ({})),
+        },
+        attendance: { updateMany: jest.fn(async () => ({ count: 1 })), findUnique: jest.fn(async () => open) },
+      };
+      return prisma;
+    };
+    const checkOutAt = async (prisma: unknown, instant: string) => {
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date(instant));
+      try {
+        return await serviceWith(prisma).checkOut({ latitude: 12.5, longitude: 75.1 }, actor);
+      } finally {
+        jest.useRealTimers();
+      }
+    };
+
+    it.each([
+      ['18:30 IST, leaving early', '2026-11-18T13:00:00.000Z', 60],
+      ['19:30 IST, on time', '2026-11-18T14:00:00.000Z', 120],
+      ['19:40 IST, after the approved end', '2026-11-18T14:10:00.000Z', 120],
+    ])('records the real check-out with location and the overtime worked (%s)', async (_l, instant, worked) => {
+      const prisma = setup('PRESENT');
+      await checkOutAt(prisma, instant);
+      expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          checkOutTime: new Date(instant), checkOutLatitude: 12.5, checkOutLongitude: 75.1,
+          checkOutLocationSource: 'DEVICE', workingMinutes: 510, status: 'PRESENT',
+        }),
+      }));
+      expect(prisma.overtime.update).toHaveBeenCalledWith({ where: { id: 'ot-1' }, data: { workedMinutes: worked } });
+    });
+
+    it('does not let the 5:30 PM reminder end overtime by mistake', async () => {
+      const prisma = setup('PRESENT', 'PENDING');
+      await expect(checkOutAt(prisma, '2026-11-18T12:05:00.000Z')).rejects.toThrow('overtime until 7:30 PM');
+      expect(prisma.attendance.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('records 17:30 when the overtime was rejected', async () => {
+      const prisma = setup('PRESENT', 'REJECTED');
+      await checkOutAt(prisma, '2026-11-18T12:40:00.000Z');
+      expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ checkOutTime: new Date('2026-11-18T12:00:00.000Z') }),
+      }));
+      expect(prisma.overtime.update).not.toHaveBeenCalled();
+    });
+
+    it('counts the full overtime for an automatic check-out', async () => {
+      const prisma = setup('PRESENT');
+      await serviceWith(prisma).closeAttendance(
+        { id: 'a-1', checkInTime, status: AttendanceStatus.PRESENT }, new Date('2026-11-18T14:00:00.000Z'), 'company-1',
+      );
+      expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ checkOutTime: new Date('2026-11-18T14:00:00.000Z'), status: 'PRESENT' }),
+      }));
+      expect(prisma.overtime.update).not.toHaveBeenCalled();
+    });
   });
 });

@@ -6,11 +6,14 @@
  * * Regular working time is 09:00–17:30. From 17:30 to 17:45 staff confirm
  *   their check-out with location (recorded at 17:30, status by hours
  *   worked). Anyone who has not checked out by 17:45 is checked out
- *   automatically at 17:30 without a location and marked HALF_DAY.
+ *   automatically at 17:30 with their last known location. Missing the
+ *   check-out never changes the day's status; only hours worked do.
+ * * Staff with overtime stay checked in and check out when it ends, at the
+ *   latest 15 minutes after its planned end (see checkOutPlan).
  * * The daily requirement is 8 h 30 min. Approved overtime first covers any
  *   shortfall of that day; only the remainder counts as overtime.
  */
-import { minutesOfDayInTz, minutesToTime, startOfDayInTz } from '../../common/utils/date.util';
+import { minutesOfDayInTz, minutesToTime, startOfDayInTz, timeToMinutes } from '../../common/utils/date.util';
 
 export interface CheckInWindow {
   label: 'morning' | 'afternoon';
@@ -30,6 +33,9 @@ export const WORKDAY_END_MINUTES = 17 * 60 + 30;
 export const REQUIRED_DAILY_MINUTES = WORKDAY_END_MINUTES - WORKDAY_START_MINUTES; // 510
 /** Last minute (17:45, inclusive) to confirm check-out with location. */
 export const CHECKOUT_CONFIRM_DEADLINE_MINUTES = 17 * 60 + 45;
+
+/** Time allowed to check out after planned overtime ends (or is rejected). */
+export const CHECKOUT_GRACE_MINUTES = CHECKOUT_CONFIRM_DEADLINE_MINUTES - WORKDAY_END_MINUTES; // 15
 
 export const windowLabel = (window: CheckInWindow): string =>
   `${formatClock(window.start)}–${formatClock(window.end)}`;
@@ -157,6 +163,74 @@ export const creditForAttendance = (
     : regularMinutesBetween(attendance.checkInTime, workdayEndOn(attendance.checkInTime));
   return computeDailyCredit(regular, approvedOvertimeMinutes);
 };
+
+/** Overtime minutes that count: what was worked, or the full request if unknown. */
+export const countedOvertimeMinutes = (
+  overtime: { durationMinutes: number; workedMinutes?: number | null },
+): number => overtime.workedMinutes ?? overtime.durationMinutes;
+
+/** Overtime worked by checking out at `checkOut`, at most the requested time. */
+export const overtimeWorkedUntil = (
+  checkIn: Date,
+  checkOut: Date,
+  durationMinutes: number,
+): number => {
+  const worked = Math.floor((checkOut.getTime() - workdayEndOn(checkIn).getTime()) / 60_000);
+  return Math.max(0, Math.min(worked, durationMinutes));
+};
+
+export interface PlannedOvertime {
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  endTime: string;
+  /** When it was approved or rejected. */
+  approvedAt: Date | null;
+}
+
+export interface CheckOutPlan {
+  /** Planned end of the overtime, or null when there is none. */
+  overtimeEndsAt: Date | null;
+  /** Last minute to check out in the app. */
+  checkOutBy: Date;
+  /** From this instant the day is closed automatically. */
+  autoCloseFrom: Date;
+  /** The check-out time recorded by an automatic check-out. */
+  autoCheckOutAt: Date;
+}
+
+/**
+ * When a checked-in day has to be closed. Without overtime: by 17:45. With
+ * pending or approved overtime: by 15 minutes after its planned end. After a
+ * rejection: 15 minutes from the decision, but never before 17:45.
+ */
+export const checkOutPlan = (
+  checkIn: Date,
+  overtimes: readonly PlannedOvertime[],
+): CheckOutPlan => {
+  const build = (by: Date, rest: Omit<CheckOutPlan, 'checkOutBy' | 'autoCloseFrom'>): CheckOutPlan => ({
+    checkOutBy: by,
+    // checkOutBy is inclusive to the end of that minute.
+    autoCloseFrom: new Date(by.getTime() + 60_000),
+    ...rest,
+  });
+  const active = overtimes.find((overtime) => overtime.status !== 'REJECTED');
+  if (active) {
+    const end = Math.max(timeToMinutes(active.endTime), WORKDAY_END_MINUTES);
+    const endsAt = atLocalMinutes(checkIn, end);
+    return build(atLocalMinutes(checkIn, end + CHECKOUT_GRACE_MINUTES), {
+      overtimeEndsAt: endsAt,
+      autoCheckOutAt: endsAt,
+    });
+  }
+  const rejectedAt = Math.max(0, ...overtimes.map((overtime) => overtime.approvedAt?.getTime() ?? 0));
+  const standard = atLocalMinutes(checkIn, CHECKOUT_CONFIRM_DEADLINE_MINUTES).getTime();
+  return build(new Date(Math.max(standard, rejectedAt + CHECKOUT_GRACE_MINUTES * 60_000)), {
+    overtimeEndsAt: null,
+    autoCheckOutAt: workdayEndOn(checkIn),
+  });
+};
+
+/** Local clock label of an instant, e.g. 7:45 PM. */
+export const clockAt = (instant: Date): string => formatClock(minutesOfDayInTz(instant));
 
 /** Hours and minutes for messages, e.g. 1h 30m. */
 export const formatDuration = (minutes: number): string => {

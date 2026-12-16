@@ -53,7 +53,9 @@ import { QueuesModule } from './queues/queues.module';
       load: [configuration],
       cache: true,
     }),
-    ScheduleModule.forRoot(),
+    // The worker container loads this module too. Timed jobs run in the API
+    // only, otherwise every reminder is sent twice.
+    ...(process.env.MODE === 'worker' ? [] : [ScheduleModule.forRoot()]),
     DatabaseModule,
     HousekeepingModule,
     WorkersModule,

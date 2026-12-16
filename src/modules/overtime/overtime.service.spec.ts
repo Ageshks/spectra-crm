@@ -35,6 +35,7 @@ function setup(attendanceRecord: Record<string, unknown> | null = null) {
     resolveEmployeeId: jest.fn().mockResolvedValue(employeeId),
     resolveManagerId: jest.fn().mockResolvedValue('manager-1'),
     closeAttendance: jest.fn().mockResolvedValue({ id: 'attendance-1' }),
+    reopenForOvertime: jest.fn().mockResolvedValue(undefined),
   };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
   const notifications = {
@@ -165,7 +166,7 @@ describe('OvertimeService', () => {
     )).rejects.toThrow('work in progress');
   });
 
-  it('after 17:45 auto checks out unconfirmed attendance at 17:30 as HALF_DAY', async () => {
+  it('after 17:45 auto checks out unconfirmed attendance at 17:30 without a half day', async () => {
     const { service, prisma, attendance, notifications } = setup();
     prisma.attendance.findMany.mockResolvedValue([{
       id: 'attendance-1',
@@ -181,12 +182,10 @@ describe('OvertimeService', () => {
       expect.objectContaining({ id: 'attendance-1' }),
       new Date('2026-11-12T12:00:00.000Z'),
       companyId,
-      undefined,
-      'HALF_DAY',
     );
     expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
       type: 'ATTENDANCE_AUTO_CHECKOUT',
-      message: expect.stringContaining('half day'),
+      message: expect.not.stringContaining('half day'),
     }));
   });
 
@@ -283,5 +282,65 @@ describe('OvertimeService', () => {
     expect(prisma.overtime.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ AND: expect.arrayContaining([{ managerId: 'manager-1' }]) }),
     }));
+  });
+
+  const openDay = (overtimes: unknown[]) => ({
+    id: 'attendance-1', checkInTime, status: 'PRESENT', overtimes,
+    employee: { userId: 'employee-user-1', companyId, assignments: [] },
+  });
+  const until1930 = (status: string, approvedAt: Date | null = null) => ({ status, endTime: '19:30:00', approvedAt });
+
+  it.each([
+    ['approved, 17:46', [until1930('APPROVED')], '2026-11-12T12:16:30.000Z', null],
+    ['approved, 19:45', [until1930('APPROVED')], '2026-11-12T14:15:30.000Z', null],
+    ['approved, 19:46', [until1930('APPROVED')], '2026-11-12T14:16:00.000Z', '2026-11-12T14:00:00.000Z'],
+    ['pending, 17:46', [until1930('PENDING')], '2026-11-12T12:16:30.000Z', null],
+    ['pending, 19:46', [until1930('PENDING')], '2026-11-12T14:16:00.000Z', '2026-11-12T14:00:00.000Z'],
+    ['rejected at 18:00, 18:15', [until1930('REJECTED', new Date('2026-11-12T12:30:00.000Z'))], '2026-11-12T12:45:30.000Z', null],
+    ['rejected at 18:00, 18:16', [until1930('REJECTED', new Date('2026-11-12T12:30:00.000Z'))], '2026-11-12T12:46:00.000Z', '2026-11-12T12:00:00.000Z'],
+  ])('automatic check-out with overtime: %s', async (_label, overtimes, instant, expected) => {
+    const { service, prisma, attendance } = setup();
+    prisma.attendance.findMany.mockResolvedValue([openDay(overtimes)] as never);
+    await at(instant, () => service.autoCheckoutAfterStandardShift());
+    if (!expected) return expect(attendance.closeAttendance).not.toHaveBeenCalled();
+    expect(attendance.closeAttendance).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'attendance-1' }), new Date(expected), companyId,
+    );
+  });
+
+  it('reopens the day when overtime is requested after checking out, and says when to check out', async () => {
+    const { service, attendance, notifications, actor } = setup(record);
+    await at('2026-11-12T12:10:00.000Z', () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, endTime: '19:30' }, actor));
+    expect(attendance.reopenForOvertime).toHaveBeenCalledWith(record);
+    expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
+      userId: actor.id, message: expect.stringContaining('by 7:45 PM'),
+    }));
+  });
+
+  it('does not reopen a day that ended before 17:30', async () => {
+    const { service, attendance, actor } = setup({ ...record, checkOutTime: new Date('2026-11-12T08:00:00.000Z') });
+    await at('2026-11-12T12:10:00.000Z', () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, endTime: '19:30' }, actor));
+    expect(attendance.reopenForOvertime).not.toHaveBeenCalled();
+  });
+
+  it('counts only the overtime worked when staff leave early', async () => {
+    const { service, prisma, actor } = setup();
+    prisma.overtime.findUnique.mockResolvedValue({ ...shortDay, status: 'APPROVED', workedMinutes: 90 } as never);
+    expect(await service.getById('ot-1', { ...actor, role: Role.ADMIN }))
+      .toMatchObject({ overtimeUsedForShortfall: 60, netOvertimeMinutes: 30 });
+  });
+
+  it('reminds staff to check out when overtime ends', async () => {
+    const { service, prisma, notifications } = setup();
+    prisma.overtime.findMany.mockResolvedValue([{
+      ...until1930('APPROVED'), employee: { user: { id: 'employee-user-1' } }, attendance: { id: 'attendance-1', checkInTime },
+    }] as never);
+    await at('2026-11-12T14:00:00.000Z', () => service.remindOvertimeCheckout());
+    expect(prisma.overtime.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ endTime: '19:30:00', date: day }),
+    }));
+    expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('by 7:45 PM') }));
   });
 });

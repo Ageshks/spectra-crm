@@ -9,7 +9,7 @@ import { AuditService } from '../../common/audit/audit.module';
 import { SETTING_KEYS } from '../../common/constants';
 import { SettingsService } from '../../common/settings/settings.module';
 import { AuthUser } from '../../common/types/auth.types';
-import { todayDateString } from '../../common/utils/date.util';
+import { minutesOfDayInTz, todayDateString } from '../../common/utils/date.util';
 import { isValidCoordinate } from '../../common/utils/geo.util';
 import {
   normalizePagination,
@@ -28,9 +28,14 @@ import {
 } from './dto/attendance.dto';
 import {
   activeCheckInWindow,
+  CHECKOUT_CONFIRM_DEADLINE_MINUTES,
   CHECK_IN_WINDOWS_TEXT,
   checkInStatus,
+  checkOutPlan,
+  clockAt,
+  countedOvertimeMinutes,
   creditForAttendance,
+  overtimeWorkedUntil,
   REQUIRED_DAILY_MINUTES,
   regularMinutesBetween,
   workdayEndOn,
@@ -53,7 +58,9 @@ export const attendanceInclude = {
       user: { select: { id: true, firstName: true, lastName: true } },
     },
   },
-  overtimes: { select: { durationMinutes: true, status: true } },
+  overtimes: {
+    select: { durationMinutes: true, workedMinutes: true, status: true, endTime: true, approvedAt: true },
+  },
 } satisfies Prisma.AttendanceInclude;
 
 type AttendanceRecord = Prisma.AttendanceGetPayload<{ include: typeof attendanceInclude }>;
@@ -66,14 +73,18 @@ type AttendanceResponse = Omit<AttendanceRecord, 'overtimes'> & {
   overtimeUsedForShortfall: number;
   /** Approved overtime left after the 8 h 30 min day is made up. */
   netOvertimeMinutes: number;
+  /** While checked in: when today's overtime is planned to end. */
+  overtimeEndsAt: Date | null;
+  /** While checked in: last minute to check out in the app. */
+  checkOutBy: Date | null;
 };
 
 const overtimeMinutes = (
-  overtimes: { durationMinutes: number; status: OvertimeStatus }[],
+  overtimes: { durationMinutes: number; workedMinutes?: number | null; status: OvertimeStatus }[],
   status: OvertimeStatus,
 ): number => overtimes
   .filter((overtime) => overtime.status === status)
-  .reduce((sum, overtime) => sum + overtime.durationMinutes, 0);
+  .reduce((sum, overtime) => sum + countedOvertimeMinutes(overtime), 0);
 
 const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse | null => {
   if (!record) return null;
@@ -81,6 +92,9 @@ const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse
   const employeeName = user ? `${user.firstName} ${user.lastName}`.trim() : null;
   const { overtimes = [], ...attendance } = record;
   const credit = creditForAttendance(attendance, overtimeMinutes(overtimes, OvertimeStatus.APPROVED));
+  const plan = attendance.checkInTime && !attendance.checkOutTime
+    ? checkOutPlan(attendance.checkInTime, overtimes)
+    : null;
   return {
     ...attendance,
     employeeName,
@@ -89,6 +103,8 @@ const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse
     pendingOvertimeMinutes: overtimeMinutes(overtimes, OvertimeStatus.PENDING),
     overtimeUsedForShortfall: credit.overtimeUsedForShortfall,
     netOvertimeMinutes: credit.netOvertimeMinutes,
+    overtimeEndsAt: plan?.overtimeEndsAt ?? null,
+    checkOutBy: plan?.checkOutBy ?? null,
   };
 };
 
@@ -195,6 +211,7 @@ export class AttendanceService {
       where: 'employeeId' in staff
         ? { employeeId_date: { employeeId: staff.employeeId, date: today } }
         : { managerId_date: { managerId: staff.managerId, date: today } },
+      include: attendanceInclude,
     });
     if (!record?.checkInTime) {
       throw new BadRequestException('No active check-in found for today');
@@ -204,6 +221,17 @@ export class AttendanceService {
     }
     if (now.getTime() < record.checkInTime.getTime()) {
       throw new BadRequestException('Check-out cannot be before check-in');
+    }
+    // Reminders ask everyone to check out by 17:45. Someone who applied for
+    // overtime and follows them would lose it, so hold them until then.
+    const { overtimeEndsAt } = checkOutPlan(record.checkInTime, record.overtimes ?? []);
+    if (
+      overtimeEndsAt && now < overtimeEndsAt &&
+      minutesOfDayInTz(now) <= CHECKOUT_CONFIRM_DEADLINE_MINUTES
+    ) {
+      throw new BadRequestException(
+        `You applied for overtime until ${clockAt(overtimeEndsAt)}. Stay checked in and check out when you finish. If you are leaving early, check out after 5:45 PM.`,
+      );
     }
     const updated = await this.closeAttendance(record, now, actor.companyId, {
       latitude: dto.latitude,
@@ -221,7 +249,9 @@ export class AttendanceService {
   /**
    * Closes an open attendance record. Only regular time (up to 17:30) is
    * counted as working minutes — time after that is overtime and counts only
-   * once an overtime request is approved. Returns null if the record was
+   * once an overtime request is approved. With an overtime request the real
+   * check-out time is kept and the overtime worked until then is recorded;
+   * otherwise the check-out is recorded at 17:30 at the latest. Returns null if the record was
    * already closed (e.g. by the 17:30 auto check-out racing a manual one).
    */
   async closeAttendance(
@@ -229,8 +259,6 @@ export class AttendanceService {
     checkOutTime: Date,
     companyId: string | null | undefined,
     location?: { latitude?: number; longitude?: number },
-    /** Overrides the hours-based status (unconfirmed auto check-out → HALF_DAY). */
-    forceStatus?: AttendanceStatus,
   ): Promise<AttendanceRecord | null> {
     if (!record.checkInTime) return null;
     // No device location (automatic check-out): fall back to the staff
@@ -238,16 +266,19 @@ export class AttendanceService {
     const deviceLocation = isValidCoordinate(location?.latitude, location?.longitude)
       ? { latitude: location!.latitude!, longitude: location!.longitude! }
       : null;
-    const lastKnown = deviceLocation ? null : await this.lastKnownLocation(record.id);
-    const cappedCheckOut = new Date(
-      Math.min(checkOutTime.getTime(), workdayEndOn(record.checkInTime).getTime()),
-    );
+    const lastKnown = deviceLocation ? null : await this.lastKnownLocation(record.id, checkOutTime);
+    const overtime = await this.prisma.overtime.findFirst({
+      where: { attendanceId: record.id, status: { not: OvertimeStatus.REJECTED } },
+      select: { id: true, durationMinutes: true },
+    });
+    const cappedCheckOut = overtime
+      ? checkOutTime
+      : new Date(Math.min(checkOutTime.getTime(), workdayEndOn(record.checkInTime).getTime()));
     const workingMinutes = regularMinutesBetween(record.checkInTime, cappedCheckOut);
     const minHalfDay = await this.settings.getNumber(
       SETTING_KEYS.MIN_HALF_DAY_MINUTES, 240, companyId ?? undefined,
     );
-    const status = forceStatus
-      ?? (workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status);
+    const status = workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status;
     const closed = await this.prisma.attendance.updateMany({
       where: { id: record.id, checkOutTime: null },
       data: {
@@ -261,7 +292,42 @@ export class AttendanceService {
       },
     });
     if (closed.count === 0) return null;
+    // An automatic check-out leaves workedMinutes empty: the full time counts.
+    if (overtime && deviceLocation) {
+      await this.prisma.overtime.update({
+        where: { id: overtime.id },
+        data: {
+          workedMinutes: overtimeWorkedUntil(record.checkInTime, cappedCheckOut, overtime.durationMinutes),
+        },
+      });
+    }
     return this.prisma.attendance.findUnique({ where: { id: record.id }, include: attendanceInclude });
+  }
+
+  /**
+   * Someone checked out at the end of the day and then applied for overtime:
+   * reopen the day so they check out again when they finish. The location of
+   * the first check-out is kept as their last known location.
+   */
+  async reopenForOvertime(record: Attendance): Promise<void> {
+    await this.prisma.attendance.update({
+      where: { id: record.id },
+      data: {
+        checkOutTime: null,
+        checkOutLatitude: null,
+        checkOutLongitude: null,
+        checkOutLocationSource: null,
+        checkOutLocationAt: null,
+        workingMinutes: null,
+        ...(record.checkOutLocationSource === 'DEVICE'
+          ? {
+              lastLatitude: record.checkOutLatitude,
+              lastLongitude: record.checkOutLongitude,
+              lastLocationAt: record.checkOutLocationAt,
+            }
+          : {}),
+      },
+    });
   }
 
   /**
@@ -271,6 +337,8 @@ export class AttendanceService {
    */
   async lastKnownLocation(
     attendanceId: string,
+    /** Service-report locations after this are ignored. */
+    until: Date,
   ): Promise<{ latitude: number; longitude: number; at: Date } | null> {
     const attendance = await this.prisma.attendance.findUnique({
       where: { id: attendanceId },
@@ -295,7 +363,7 @@ export class AttendanceService {
       const reportLocation = await this.prisma.serviceReportLocation.findFirst({
         where: {
           submittedById: userId,
-          recordedAt: { gte: attendance.checkInTime, lte: workdayEndOn(attendance.checkInTime) },
+          recordedAt: { gte: attendance.checkInTime, lte: until },
         },
         orderBy: { recordedAt: 'desc' },
         select: { latitude: true, longitude: true, capturedAt: true, recordedAt: true },
@@ -383,7 +451,7 @@ export class AttendanceService {
         orderBy: { date: 'asc' },
         select: {
           id: true, date: true, startTime: true, endTime: true, durationMinutes: true,
-          status: true, reason: true, attendanceId: true,
+          workedMinutes: true, status: true, reason: true, attendanceId: true,
         },
       }),
     ]);

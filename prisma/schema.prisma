@@ -1018,6 +1018,9 @@ model Overtime {
   startTime        String                @db.VarChar(8)
   endTime          String                @db.VarChar(8)
   durationMinutes  Int
+  /// Overtime actually worked, 17:30 to check-out, at most durationMinutes.
+  /// Null: the full durationMinutes counts (see countedOvertimeMinutes).
+  workedMinutes    Int?
   breakMinutes     Int                   @default(0)
   reason           String?
   status           OvertimeStatus        @default(PENDING)

@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { AttendanceStatus, NotificationType, OvertimePaymentStatus, OvertimeStatus, Prisma, Role, WorkAssignmentStatus } from '@prisma/client';
+import { NotificationType, OvertimePaymentStatus, OvertimeStatus, Prisma, Role, WorkAssignmentStatus } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
 import { AuditService } from '../../common/audit/audit.module';
 import { AuthUser } from '../../common/types/auth.types';
@@ -25,7 +25,11 @@ import { PrismaService } from '../../database/prisma.service';
 import {
   atLocalMinutes,
   CHECKOUT_CONFIRM_DEADLINE_MINUTES,
+  checkOutPlan,
+  clockAt,
+  countedOvertimeMinutes,
   creditForAttendance,
+  CreditableAttendance,
   formatClock,
   formatDuration,
   REQUIRED_DAILY_MINUTES,
@@ -59,7 +63,9 @@ const overtimeInclude = {
     },
   },
   approvedBy: { select: { id: true, firstName: true, lastName: true } },
-  attendance: { select: { checkInTime: true, checkOutTime: true, workingMinutes: true } },
+  attendance: {
+    select: { id: true, checkInTime: true, checkOutTime: true, workingMinutes: true },
+  },
 } satisfies Prisma.OvertimeInclude;
 
 type OvertimeRecord = Prisma.OvertimeGetPayload<{ include: typeof overtimeInclude }>;
@@ -70,9 +76,11 @@ type OvertimeRecord = Prisma.OvertimeGetPayload<{ include: typeof overtimeInclud
  * is what approving it would give; rejected overtime counts for nothing.
  */
 export const overtimeSplit = (
-  record: Pick<OvertimeRecord, 'attendance' | 'durationMinutes' | 'status'>,
+  record: Pick<OvertimeRecord, 'durationMinutes' | 'workedMinutes' | 'status'> & {
+    attendance: CreditableAttendance | null;
+  },
 ) => {
-  const minutes = record.status === OvertimeStatus.REJECTED ? 0 : record.durationMinutes;
+  const minutes = record.status === OvertimeStatus.REJECTED ? 0 : countedOvertimeMinutes(record);
   const credit = creditForAttendance(record.attendance, minutes);
   return {
     requiredDailyMinutes: REQUIRED_DAILY_MINUTES,
@@ -254,6 +262,23 @@ export class OvertimeService {
       entity: 'Overtime', entityId: created.id, userId: actor.id,
       newValues: { durationMinutes, startTime: created.startTime, endTime: created.endTime } as Prisma.InputJsonValue,
     });
+    // Already checked out at the end of the day: they are working on after all.
+    if (isStaffRequest && record.checkOutTime && record.checkOutTime >= workdayEndOn(record.checkInTime)) {
+      await this.attendance.reopenForOvertime(record);
+    }
+    if (isStaffRequest) {
+      const plan = checkOutPlan(record.checkInTime, [
+        { status: OvertimeStatus.PENDING, endTime: `${minutesToTime(end)}:00`, approvedAt: null },
+      ]);
+      await this.notifications.notify({
+        userId: actor.id,
+        title: 'Overtime request sent',
+        message: `You asked to work until ${formatClock(end)}. Stay checked in, then check out with location on when you finish, by ${clockAt(plan.checkOutBy)}. You do not need to check out by 5:45 PM.`,
+        type: NotificationType.OVERTIME_DECISION,
+        referenceType: 'overtime',
+        referenceId: created.id,
+      });
+    }
     const staffUser = created.employee?.user ?? created.manager?.user;
     const staffName = staffUser ? `${staffUser.firstName} ${staffUser.lastName}`.trim() : 'A staff member';
     await this.notifications.notifyCompanyRoles(
@@ -360,7 +385,7 @@ export class OvertimeService {
       await this.notifications.notify({
         userId,
         title: 'Overtime application reminder',
-        message: 'Regular working time ends in 10 minutes (5:30 PM). Check out with location on between 5:30 and 5:45 PM, otherwise today is marked as a half day. If your work continues, also apply from Overtime in your staff profile before 5:45 PM. Overtime starts at 5:30 PM once approved, and first makes up any hours you are short of 8h 30m.',
+        message: 'Regular working time ends in 10 minutes (5:30 PM). Check out with location on between 5:30 and 5:45 PM, otherwise you are checked out automatically with your last known location. If your work continues, apply from Overtime in your staff profile before 5:45 PM instead, stay checked in, and check out when you finish. Overtime starts at 5:30 PM once approved, and first makes up any hours you are short of 8h 30m.',
         type: NotificationType.OVERTIME_REMINDER,
         referenceType: 'overtime_reminder',
         referenceId: attendance.id,
@@ -369,7 +394,7 @@ export class OvertimeService {
   }
 
   /**
-   * 17:30 — ask everyone still checked in to confirm check-out with location
+   * 17:30 — ask everyone still checked in without overtime to confirm check-out with location
    * on by 17:45. The push opens the app's Attendance screen (ATTENDANCE_*).
    */
   @Cron('30 17 * * *', { name: 'attendance-confirm-checkout', timeZone: 'Asia/Kolkata' })
@@ -381,6 +406,7 @@ export class OvertimeService {
         date: today,
         checkInTime: { not: null },
         checkOutTime: null,
+        overtimes: { none: { status: { not: OvertimeStatus.REJECTED } } },
       },
       select: { id: true, employee: { select: { userId: true } }, manager: { select: { userId: true } } },
       take: 1000,
@@ -391,7 +417,7 @@ export class OvertimeService {
       await this.notifications.notify({
         userId,
         title: 'Confirm your check-out',
-        message: 'Regular working time has ended. Turn on location and check out in the app before 5:45 PM to be marked present. If you have not checked out by 5:45 PM, today is marked as a half day.',
+        message: 'Regular working time has ended. Turn on location and check out in the app before 5:45 PM. After that you are checked out automatically at 5:30 PM with your last known location. Still working? Apply for overtime before 5:45 PM instead and check out when you finish.',
         type: NotificationType.ATTENDANCE_REMINDER,
         referenceType: 'attendance',
         referenceId: attendance.id,
@@ -399,11 +425,41 @@ export class OvertimeService {
     }
   }
 
+  /** When planned overtime ends — ask staff still checked in to check out. */
+  @Cron('* 17-23 * * *', { name: 'overtime-end-checkout-reminder', timeZone: 'Asia/Kolkata' })
+  async remindOvertimeCheckout(): Promise<void> {
+    const now = new Date();
+    const ending = await this.prisma.overtime.findMany({
+      where: {
+        date: new Date(`${todayDateString(now)}T00:00:00.000Z`),
+        endTime: `${minutesToTime(minutesOfDayInTz(now))}:00`,
+        status: { not: OvertimeStatus.REJECTED },
+        attendance: { is: { checkInTime: { not: null }, checkOutTime: null } },
+      },
+      include: overtimeInclude,
+      take: 1000,
+    });
+    for (const overtime of ending) {
+      const userId = overtime.employee?.user.id ?? overtime.manager?.user.id;
+      if (!userId || !overtime.attendance?.checkInTime) continue;
+      const plan = checkOutPlan(overtime.attendance.checkInTime, [overtime]);
+      await this.notifications.notify({
+        userId,
+        title: 'Overtime ended — check out',
+        message: `Your overtime was planned until ${clockAt(now)}. Turn on location and check out in the app by ${clockAt(plan.checkOutBy)}.`,
+        type: NotificationType.ATTENDANCE_REMINDER,
+        referenceType: 'attendance',
+        referenceId: overtime.attendance.id,
+      });
+    }
+  }
+
   /**
-   * After the 17:45 confirmation deadline, checks out everyone still checked
-   * in at 17:30 without a location and marks the day HALF_DAY (they did not
-   * confirm check-out with location). Runs every minute so it also closes
-   * any day left open (e.g. server downtime); those are closed the same way.
+   * Checks out everyone who has not done so by their deadline (checkOutPlan),
+   * with their last known location. Without overtime: after 17:45, recorded
+   * at 17:30. With overtime: 15 minutes after its planned
+   * end, recorded at that end, and the full overtime counts. Runs every minute so it also closes
+   * any day left open (e.g. server downtime).
    */
   @Cron('* * * * *', { name: 'attendance-workday-end-auto-checkout', timeZone: 'Asia/Kolkata' })
   async autoCheckoutAfterStandardShift(): Promise<void> {
@@ -421,6 +477,7 @@ export class OvertimeService {
         id: true,
         checkInTime: true,
         status: true,
+        overtimes: { select: { status: true, endTime: true, approvedAt: true } },
         employee: {
           select: {
             userId: true,
@@ -444,28 +501,28 @@ export class OvertimeService {
     });
     for (const attendance of attendances) {
       if (!attendance.checkInTime) continue;
+      const plan = checkOutPlan(attendance.checkInTime, attendance.overtimes ?? []);
+      if (now < plan.autoCloseFrom) continue;
       const userId = attendance.employee?.userId ?? attendance.manager?.userId;
       const companyId = attendance.employee?.companyId ?? attendance.manager?.companyId;
       const closed = await this.attendance.closeAttendance(
         attendance,
-        workdayEndOn(attendance.checkInTime),
+        plan.autoCheckOutAt,
         companyId,
-        undefined,
-        AttendanceStatus.HALF_DAY,
       );
       if (!closed || !userId) continue;
       const hasOngoingWork = attendance.employee
         ? attendance.employee.assignments.length > 0
         : (attendance.manager?.workOrders.length ?? 0) > 0;
-      const halfDay = 'You did not check out with location on by 5:45 PM, so you were checked out automatically at 5:30 PM and today is marked as a half day.';
+      const text = `You did not check out by ${clockAt(plan.checkOutBy)}, so you were checked out automatically at ${clockAt(plan.autoCheckOutAt)} with your last known location.`;
       await this.notifications.notify({
         userId,
-        title: 'Auto checked out — half day',
-        message: hasOngoingWork
-          ? `${halfDay} Your work is still in progress. Time after 5:30 PM counts only if you applied for overtime by 5:45 PM and it is approved.`
-          : halfDay,
+        title: 'Auto checked out',
+        message: hasOngoingWork && !plan.overtimeEndsAt
+          ? `${text} Your work is still in progress. Time after 5:30 PM counts only as approved overtime.`
+          : text,
         type: NotificationType.ATTENDANCE_AUTO_CHECKOUT,
-        referenceType: hasOngoingWork ? 'overtime_reminder' : 'attendance',
+        referenceType: 'attendance',
         referenceId: attendance.id,
       });
     }
@@ -545,13 +602,22 @@ export class OvertimeService {
       action: dto.decision === OvertimeStatus.APPROVED ? 'APPROVE_OVERTIME' : 'REJECT_OVERTIME',
       module: 'overtime', entity: 'Overtime', entityId: id, userId: actor.id,
     });
+    const day = updated.attendance;
+    const approved = dto.decision === OvertimeStatus.APPROVED;
+    let checkOutText = '';
+    if (day?.checkInTime && !day.checkOutTime) {
+      const plan = checkOutPlan(day.checkInTime, [updated]);
+      checkOutText = approved
+        ? ` Check out with location on when you finish, by ${clockAt(plan.checkOutBy)}.`
+        : ` Check out with location on by ${clockAt(plan.checkOutBy)}.`;
+    }
     const staffUserId = record.employee?.user.id ?? record.manager?.user.id;
     if (staffUserId) await this.notifications.notify({
       userId: staffUserId,
       title: `Overtime ${dto.decision.toLowerCase()}`,
       message: dto.decision === OvertimeStatus.APPROVED
-        ? `Your overtime on ${todayDateString(record.date)} from 5:30 PM (${formatDuration(record.durationMinutes)}) was approved: ${splitText(overtimeSplit(updated))}.`
-        : `Your overtime on ${todayDateString(record.date)} (${formatDuration(record.durationMinutes)}) was rejected. Time after 5:30 PM will not be counted.`,
+        ? `Your overtime on ${todayDateString(record.date)} from 5:30 PM (${formatDuration(record.durationMinutes)}) was approved: ${splitText(overtimeSplit(updated))}.${checkOutText}`
+        : `Your overtime on ${todayDateString(record.date)} (${formatDuration(record.durationMinutes)}) was rejected. Time after 5:30 PM will not be counted.${checkOutText}`,
       type: NotificationType.OVERTIME_DECISION,
       referenceType: 'overtime', referenceId: id,
     });
