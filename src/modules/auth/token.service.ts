@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { Role, User } from '@prisma/client';
+import { User } from '@prisma/client';
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { JwtPayload } from '../../common/types/auth.types';
@@ -76,15 +76,7 @@ export class TokenService {
     const record = await this.prisma.refreshToken.findUnique({
       where: { tokenHash },
       include: {
-        user: {
-          include: {
-            employee: {
-              select: {
-                designationRecord: { select: { isActive: true, canUseFieldApp: true } },
-              },
-            },
-          },
-        },
+        user: true,
       },
     });
 
@@ -93,13 +85,6 @@ export class TokenService {
     }
     if (!record.user.isActive) {
       throw new Error('ACCOUNT_DISABLED');
-    }
-    if (
-      record.user.role === Role.EMPLOYEE &&
-      (!record.user.employee?.designationRecord?.isActive ||
-        !record.user.employee.designationRecord.canUseFieldApp)
-    ) {
-      throw new Error('FIELD_APP_ACCESS_DENIED');
     }
 
     await this.prisma.$transaction([

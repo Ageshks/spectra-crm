@@ -415,7 +415,11 @@ export class EmployeesService {
     });
     if (!existing) throw new NotFoundException('Employee not found');
 
+    const officeTasks = await this.prisma.officeTask.count({
+      where: { OR: [{ assigneeId: existing.userId }, { createdById: existing.userId }] },
+    });
     const references =
+      officeTasks +
       existing._count.assignments +
       existing._count.transfersFrom +
       existing._count.transfersTo +

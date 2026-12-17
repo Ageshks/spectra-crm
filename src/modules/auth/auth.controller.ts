@@ -40,7 +40,7 @@ export class AuthController {
   @HttpCode(200)
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({
-    summary: 'Login with email and password; field app access is limited by employee designation',
+    summary: 'Login with email and password; every active account can sign in, whatever the designation',
   })
   @ResponseMessage('Login successful')
   login(@Body() dto: LoginDto, @Req() req: Request) {

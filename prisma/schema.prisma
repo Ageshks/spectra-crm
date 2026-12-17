@@ -434,6 +434,8 @@ model Designation {
   id             String     @id @default(uuid()) @db.Uuid
   name           String     @unique @db.VarChar(120)
   isActive       Boolean    @default(true)
+  /// Staff with this designation can be given field work (assignments and
+  /// transfers). It does not limit sign-in: all active staff can sign in.
   canUseFieldApp Boolean    @default(false)
   createdAt      DateTime   @default(now())
   updatedAt      DateTime   @updatedAt

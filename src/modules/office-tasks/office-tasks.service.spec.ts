@@ -23,7 +23,8 @@ function setup() {
     officeTask: {
       create: jest.fn().mockResolvedValue(task(OfficeTaskStatus.STARTED)),
       findUnique: jest.fn().mockResolvedValue(task(OfficeTaskStatus.STARTED)),
-      update: jest.fn().mockResolvedValue(task(OfficeTaskStatus.IN_PROGRESS)),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      findUniqueOrThrow: jest.fn().mockResolvedValue(task(OfficeTaskStatus.IN_PROGRESS)),
     },
   };
   const notifications = { notify: jest.fn().mockResolvedValue('n-1') };
@@ -50,5 +51,25 @@ describe('OfficeTasksService notifications', () => {
       type: 'OFFICE_TASK_UPDATED',
       message: 'Asha K marked "File GST returns" as in progress.',
     }));
+  });
+
+  it('tells both the assigner and the assignee when someone else updates the task', async () => {
+    const { service, notifications } = setup();
+    await service.updateStatus('task-1', OfficeTaskStatus.IN_PROGRESS, { ...admin, id: 'manager-1', role: Role.MANAGER });
+    const told = notifications.notify.mock.calls.map(([input]) => (input as { userId: string }).userId);
+    expect(told.sort()).toEqual(['admin-1', 'staff-1']);
+  });
+
+  it('rejects and stays silent when another update got there first', async () => {
+    const { service, prisma, notifications } = setup();
+    prisma.officeTask.updateMany.mockResolvedValue({ count: 0 } as never);
+    await expect(service.updateStatus('task-1', OfficeTaskStatus.IN_PROGRESS, staff)).rejects.toThrow('just updated');
+    expect(notifications.notify).not.toHaveBeenCalled();
+  });
+
+  it('does not let a task skip straight to completed, or staff touch someone else\'s task', async () => {
+    const { service } = setup();
+    await expect(service.updateStatus('task-1', OfficeTaskStatus.COMPLETED, staff)).rejects.toThrow('must move from');
+    await expect(service.updateStatus('task-1', OfficeTaskStatus.IN_PROGRESS, { ...staff, id: 'staff-2' })).rejects.toThrow('assigned to you');
   });
 });
