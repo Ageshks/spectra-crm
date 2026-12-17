@@ -190,11 +190,13 @@ When creating an employee, pass the selected `designationId` to `POST /api/v1/em
 - `PATCH /api/v1/managers/:id/status` — activate/deactivate
 
 ### Service categories — `/api/v1/service-categories`
-- `GET /api/v1/service-categories` — Public, browse active categories
-- `POST /api/v1/service-categories` — ADMIN, SUPER_ADMIN, create category
+Two levels: a main category and its subcategories (`parentId`). Services belong to a subcategory.
+- `GET /api/v1/service-categories` — Public, browse active categories; `?parentId=` lists one category's subcategories
+- `GET /api/v1/service-categories/tree` — Public, active main categories with nested `subcategories` and active service counts
+- `POST /api/v1/service-categories` — ADMIN, MANAGER, SUPER_ADMIN, create a category, or a subcategory with `parentId`
 - `GET /api/v1/service-categories/:id` — Bearer, get category
-- `PATCH /api/v1/service-categories/:id` — ADMIN, SUPER_ADMIN, update
-- `DELETE /api/v1/service-categories/:id` — ADMIN, SUPER_ADMIN, deactivate (soft delete)
+- `PATCH /api/v1/service-categories/:id` — ADMIN, MANAGER, SUPER_ADMIN, update or move a subcategory
+- `DELETE /api/v1/service-categories/:id` — ADMIN, SUPER_ADMIN, deactivate (soft delete); refused while it has active subcategories or services
 
 ### Services — `/api/v1/services`
 - `GET /api/v1/services` — Public, browse active services

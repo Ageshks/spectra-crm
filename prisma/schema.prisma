@@ -466,9 +466,12 @@ model Manager {
 // Catalog & CRM: categories, services, enquiries, bookings
 // ---------------------------------------------------------------
 
+/// Two levels: a main category (parentId null) and its subcategories.
+/// Services belong to a subcategory.
 model ServiceCategory {
   id          String   @id @default(uuid()) @db.Uuid
   companyId   String   @db.Uuid
+  parentId    String?  @db.Uuid
   name        String   @db.VarChar(150)
   description String?
   image       String?
@@ -476,9 +479,12 @@ model ServiceCategory {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  company  Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  services Service[]
+  company       Company           @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  parent        ServiceCategory?  @relation("CategoryTree", fields: [parentId], references: [id], onDelete: Restrict)
+  subcategories ServiceCategory[] @relation("CategoryTree")
+  services      Service[]
 
+  @@index([parentId])
   @@index([isActive])
   @@index([companyId])
 }

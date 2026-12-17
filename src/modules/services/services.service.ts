@@ -21,7 +21,10 @@ export class ServicesService {
   async list(query: ListServicesDto): Promise<PaginatedResult<unknown>> {
     const { skip, take, page, limit, sortBy, sortOrder, search } = normalizePagination(query);
     const where: Prisma.ServiceWhereInput = {
-      ...(query.categoryId ? { categoryId: query.categoryId } : {}),
+      // A main category covers the services of all its subcategories.
+      ...(query.categoryId
+        ? { category: { OR: [{ id: query.categoryId }, { parentId: query.categoryId }] } }
+        : {}),
       company: { slug: query.companySlug ?? 'default' },
       ...(query.isActive !== undefined ? { isActive: query.isActive } : {}),
       ...(search
@@ -43,7 +46,7 @@ export class ServicesService {
           id: true, companyId: true, categoryId: true, name: true, description: true, image: true,
           estimatedDuration: true, basePrice: true, requiresMaintenance: true,
           defaultMaintenanceFrequency: true, isActive: true, createdAt: true, updatedAt: true,
-          category: { select: { id: true, name: true } },
+          category: { select: { id: true, name: true, parent: { select: { id: true, name: true } } } },
         },
       }),
       this.prisma.service.count({ where }),
@@ -54,7 +57,7 @@ export class ServicesService {
   async getById(id: string, actor?: AuthUser): Promise<unknown> {
     const service = await this.prisma.service.findFirst({
       where: { id, ...(actor && actor.role !== Role.SUPER_ADMIN ? { companyId: actor.companyId ?? '__none__' } : {}) },
-      include: { category: { select: { id: true, name: true, image: true } } },
+      include: { category: { select: { id: true, name: true, image: true, parent: { select: { id: true, name: true } } } } },
     });
     if (!service) throw new NotFoundException('Service not found');
     return service;
@@ -64,11 +67,7 @@ export class ServicesService {
     const companyId = actor.role === Role.SUPER_ADMIN ? dto.companyId ?? actor.companyId : actor.companyId;
     if (!companyId) throw new BadRequestException('companyId is required');
     if (actor.role !== Role.SUPER_ADMIN && dto.companyId && dto.companyId !== actor.companyId) throw new BadRequestException('Cross-company catalog access is not allowed');
-    const category = await this.prisma.serviceCategory.findUnique({
-      where: { id: dto.categoryId },
-    });
-    if (!category) throw new BadRequestException('Category does not exist');
-    if (category.companyId !== companyId) throw new BadRequestException('Category belongs to another company');
+    await this.assertSubcategory(dto.categoryId, companyId);
 
     const service = await this.prisma.service.create({
       data: {
@@ -85,7 +84,7 @@ export class ServicesService {
         defaultMaintenanceFrequency: dto.defaultMaintenanceFrequency ?? null,
         isActive: dto.isActive ?? true,
       },
-      include: { category: { select: { id: true, name: true } } },
+      include: { category: { select: { id: true, name: true, parent: { select: { id: true, name: true } } } } },
     });
 
     await this.audit.log({
@@ -102,12 +101,9 @@ export class ServicesService {
   async update(id: string, dto: UpdateServiceDto, actor: AuthUser): Promise<unknown> {
     const existing = await this.prisma.service.findFirst({ where: { id, ...(actor.role === Role.SUPER_ADMIN ? {} : { companyId: actor.companyId ?? '__none__' }) } });
     if (!existing) throw new NotFoundException('Service not found');
-    if (dto.categoryId) {
-      const category = await this.prisma.serviceCategory.findUnique({
-        where: { id: dto.categoryId },
-      });
-      if (!category) throw new BadRequestException('Category does not exist');
-      if (category.companyId !== existing.companyId) throw new BadRequestException('Category belongs to another company');
+    // A service saved before subcategories existed can still be edited in place.
+    if (dto.categoryId && dto.categoryId !== existing.categoryId) {
+      await this.assertSubcategory(dto.categoryId, existing.companyId);
     }
 
     const service = await this.prisma.service.update({
@@ -123,7 +119,7 @@ export class ServicesService {
             ? null
             : (dto.defaultMaintenanceFrequency ?? undefined),
       },
-      include: { category: { select: { id: true, name: true } } },
+      include: { category: { select: { id: true, name: true, parent: { select: { id: true, name: true } } } } },
     });
 
     await this.audit.log({
@@ -180,5 +176,12 @@ export class ServicesService {
       oldValues: { name: existing.name },
     });
     return { id, deleted: true };
+  }
+
+  private async assertSubcategory(id: string, companyId: string): Promise<void> {
+    const category = await this.prisma.serviceCategory.findUnique({ where: { id } });
+    if (!category || !category.isActive) throw new BadRequestException('Category does not exist');
+    if (category.companyId !== companyId) throw new BadRequestException('Category belongs to another company');
+    if (!category.parentId) throw new BadRequestException('Choose a subcategory for this service');
   }
 }

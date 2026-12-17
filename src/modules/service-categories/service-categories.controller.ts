@@ -7,6 +7,7 @@ import { ResponseMessage } from '../../common/decorators/response-message.decora
 import { Roles } from '../../common/decorators/roles.decorator';
 import { AuthUser } from '../../common/types/auth.types';
 import {
+  CategoryTreeDto,
   CreateCategoryDto,
   ListCategoriesDto,
   UpdateCategoryDto,
@@ -27,9 +28,17 @@ export class ServiceCategoriesController {
     return this.categories.list({ ...query, isActive: query.isActive ?? true });
   }
 
+  @Public()
+  @Get('tree')
+  @ApiOperation({ summary: 'Active main categories with their active subcategories (public)' })
+  @ResponseMessage('Category tree retrieved')
+  tree(@Query() query: CategoryTreeDto) {
+    return this.categories.tree(query.companySlug);
+  }
+
   @Post()
   @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Create a service category' })
+  @ApiOperation({ summary: 'Create a category, or a subcategory when parentId is given' })
   @ResponseMessage('Category created')
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateCategoryDto) {
     return this.categories.create(dto, user);
