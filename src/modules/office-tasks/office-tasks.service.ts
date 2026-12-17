@@ -5,6 +5,9 @@ import { PrismaService } from '../../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateOfficeTaskDto } from './dto/office-tasks.dto';
 
+/** A completion this soon after the start is a double tap, not finished work. */
+const DOUBLE_TAP_MS = 3000;
+
 const officeTaskInclude = {
   assignee: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
   createdBy: { select: { id: true, firstName: true, lastName: true } },
@@ -103,6 +106,9 @@ export class OfficeTasksService {
     };
     if (next[task.status] !== status) {
       throw new BadRequestException(`Office tasks must move from ${task.status} to ${next[task.status] ?? 'no further status'}`);
+    }
+    if (status === OfficeTaskStatus.COMPLETED && Date.now() - task.startedAt.getTime() < DOUBLE_TAP_MS) {
+      throw new ConflictException('This task was only just started. Mark it complete once the work is finished.');
     }
     // Matching on the status just read keeps a double tap, or two people
     // updating at once, from applying and notifying twice.

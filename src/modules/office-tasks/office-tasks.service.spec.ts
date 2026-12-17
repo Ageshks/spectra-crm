@@ -13,6 +13,7 @@ const task = (status: OfficeTaskStatus) => ({
   createdById: 'admin-1',
   dueDate: null,
   status,
+  startedAt: new Date(Date.now() - 60_000),
   assignee: { id: 'staff-1', firstName: 'Asha', lastName: 'K' },
   createdBy: { id: 'admin-1', firstName: 'Rahul', lastName: 'M' },
 });
@@ -65,6 +66,16 @@ describe('OfficeTasksService notifications', () => {
     prisma.officeTask.updateMany.mockResolvedValue({ count: 0 } as never);
     await expect(service.updateStatus('task-1', OfficeTaskStatus.IN_PROGRESS, staff)).rejects.toThrow('just updated');
     expect(notifications.notify).not.toHaveBeenCalled();
+  });
+
+  it('ignores a double tap on start, but lets finished work be completed', async () => {
+    const { service, prisma } = setup();
+    prisma.officeTask.findUnique.mockResolvedValue({ ...task(OfficeTaskStatus.IN_PROGRESS), startedAt: new Date() } as never);
+    await expect(service.updateStatus('task-1', OfficeTaskStatus.COMPLETED, staff)).rejects.toThrow('only just started');
+    expect(prisma.officeTask.updateMany).not.toHaveBeenCalled();
+    prisma.officeTask.findUnique.mockResolvedValue(task(OfficeTaskStatus.IN_PROGRESS) as never);
+    await service.updateStatus('task-1', OfficeTaskStatus.COMPLETED, staff);
+    expect(prisma.officeTask.updateMany).toHaveBeenCalledTimes(1);
   });
 
   it('does not let a task skip straight to completed, or staff touch someone else\'s task', async () => {
