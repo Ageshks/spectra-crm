@@ -36,6 +36,7 @@ function setup(attendanceRecord: Record<string, unknown> | null = null) {
     resolveManagerId: jest.fn().mockResolvedValue('manager-1'),
     closeAttendance: jest.fn().mockResolvedValue({ id: 'attendance-1' }),
     reopenForOvertime: jest.fn().mockResolvedValue(undefined),
+    approvedEarlyStart: jest.fn().mockResolvedValue(null),
   };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
   const notifications = {
@@ -151,11 +152,11 @@ describe('OvertimeService', () => {
     expect(after.canApply).toBe(false);
   });
 
-  it('rejects overtime that starts inside regular time', async () => {
+  it('rejects admin-recorded overtime that starts inside regular time', async () => {
     const { service, actor } = setup(record);
-    await expect(at('2026-11-12T12:00:00.000Z', () =>
-      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:00', endTime: '18:00' }, actor),
-    )).rejects.toThrow('5:30 PM');
+    await expect(at('2026-11-13T12:00:00.000Z', () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:00', endTime: '18:00', employeeId }, { ...actor, role: Role.ADMIN }),
+    )).rejects.toThrow('starts at 5:30 PM');
   });
 
   it('rejects requests without in-progress or late-completed work', async () => {
@@ -189,16 +190,20 @@ describe('OvertimeService', () => {
     }));
   });
 
+  const openDay = (overtimes: unknown[]) => ({
+    id: 'attendance-1', checkInTime, status: 'PRESENT', overtimes,
+    employee: { userId: 'employee-user-1', companyId, assignments: [] },
+  });
+
   it.each([
     ['10:30 IST', '2026-11-12T05:00:00.000Z'],
     ['17:30 IST', '2026-11-12T12:00:30.000Z'],
     ['17:45 IST', '2026-11-12T12:15:59.000Z'],
   ])('leaves today open for confirmation until 17:45 (%s)', async (_label, instant) => {
-    const { service, prisma } = setup();
+    const { service, prisma, attendance } = setup();
+    prisma.attendance.findMany.mockResolvedValue([openDay([])] as never);
     await at(instant, () => service.autoCheckoutAfterStandardShift());
-    expect(prisma.attendance.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: expect.objectContaining({ date: { lt: day } }),
-    }));
+    expect(attendance.closeAttendance).not.toHaveBeenCalled();
   });
 
   it('at 17:30 asks everyone still checked in to confirm check-out', async () => {
@@ -234,21 +239,24 @@ describe('OvertimeService', () => {
     }));
   });
 
-  it('defaults the start to 17:30 and rejects any other start time', async () => {
+  it('always starts staff overtime when the day ends (17:30), whatever start the app sends', async () => {
     const { service, prisma, actor } = setup(record);
     await at('2026-11-12T12:00:00.000Z', () =>
       service.request({ date: '2026-11-12', breakMinutes: 0, endTime: '19:30' }, actor));
     expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ startTime: '17:30:00', durationMinutes: 120 }),
     }));
-    await expect(at('2026-11-12T12:00:00.000Z', () =>
-      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '18:00', endTime: '19:30' }, actor),
-    )).rejects.toThrow('starts at 5:30 PM');
+    prisma.overtime.create.mockClear();
+    await at('2026-11-12T12:00:00.000Z', () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '18:00', endTime: '19:30' }, actor));
+    expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ startTime: '17:30:00', durationMinutes: 120 }),
+    }));
   });
 
   // Checked in at 10:00 IST → 7 h 30 min worked, 1 h short.
   const shortDay = {
-    id: 'ot-1', date: day, durationMinutes: 150, status: 'PENDING',
+    id: 'ot-1', date: day, startTime: '17:30:00', durationMinutes: 150, status: 'PENDING',
     employee: { companyId, user: { id: 'employee-user-1' } },
     attendance: {
       checkInTime: new Date('2026-11-12T04:30:00.000Z'),
@@ -284,10 +292,6 @@ describe('OvertimeService', () => {
     }));
   });
 
-  const openDay = (overtimes: unknown[]) => ({
-    id: 'attendance-1', checkInTime, status: 'PRESENT', overtimes,
-    employee: { userId: 'employee-user-1', companyId, assignments: [] },
-  });
   const until1930 = (status: string, approvedAt: Date | null = null) => ({ status, endTime: '19:30:00', approvedAt });
 
   it.each([
@@ -342,5 +346,72 @@ describe('OvertimeService', () => {
       where: expect.objectContaining({ endTime: '19:30:00', date: day }),
     }));
     expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('by 7:45 PM') }));
+  });
+});
+
+describe('OvertimeService on an early day (approved 7:00 start)', () => {
+  const early = {
+    id: 'attendance-1', employeeId, date: day, shiftStartMinutes: 7 * 60,
+    checkInTime: new Date('2026-11-12T01:35:00.000Z'), // 07:05 IST
+    checkOutTime: null, workingMinutes: null,
+  };
+
+  it.each([
+    ['3:14 PM', '2026-11-12T09:44:00.000Z', false],
+    ['3:15 PM', '2026-11-12T09:45:00.000Z', true],
+    ['3:45 PM', '2026-11-12T10:15:59.000Z', true],
+    ['3:46 PM', '2026-11-12T10:16:00.000Z', false],
+    ['5:30 PM', '2026-11-12T12:00:00.000Z', false],
+  ])('opens the apply window 3:15–3:45 PM (%s)', async (_label, instant, open) => {
+    const { service, prisma, actor } = setup(early);
+    const attempt = at(instant, () =>
+      service.request({ date: '2026-11-12', breakMinutes: 0, startTime: '17:30', endTime: '17:00' }, actor));
+    if (open) await attempt;
+    else await expect(attempt).rejects.toThrow('between 3:15 PM and 3:45 PM');
+    if (open) {
+      expect(prisma.overtime.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ startTime: '15:30:00', endTime: '17:00:00', durationMinutes: 90 }),
+      }));
+    }
+  });
+
+  it('reports the early window and start in eligibility', async () => {
+    const { service, actor } = setup(early);
+    const result = await at('2026-11-12T09:50:00.000Z', () => service.eligibilityToday(actor)) as Record<string, unknown>;
+    expect(result).toMatchObject({ canApply: true, earliestStartTime: '15:30', shiftStart: '07:00' });
+    expect(result.eligibleAt).toEqual(new Date('2026-11-12T09:45:00.000Z'));
+  });
+
+  it('closes an early day after 3:45 PM, recorded at 3:30 PM', async () => {
+    const { service, prisma, attendance } = setup();
+    prisma.attendance.findMany.mockResolvedValue([{
+      ...early, status: 'PRESENT', overtimes: [],
+      employee: { userId: 'employee-user-1', companyId, assignments: [] },
+    }] as never);
+    await at('2026-11-12T10:15:30.000Z', () => service.autoCheckoutAfterStandardShift());
+    expect(attendance.closeAttendance).not.toHaveBeenCalled();
+    await at('2026-11-12T10:16:00.000Z', () => service.autoCheckoutAfterStandardShift());
+    expect(attendance.closeAttendance).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'attendance-1' }), new Date('2026-11-12T10:00:00.000Z'), companyId,
+    );
+  });
+
+  it('sends the ten-minute and confirm-check-out reminders at 3:20 and 3:30 PM', async () => {
+    const { service, prisma, notifications } = setup();
+    prisma.attendance.findMany.mockResolvedValue([{
+      id: 'attendance-1', shiftStartMinutes: 7 * 60,
+      employee: { userId: 'employee-user-1', assignments: [{ id: 'a-1' }] }, manager: null,
+    }] as never);
+    await at('2026-11-12T11:50:00.000Z', () => service.remindBeforeOvertimeEligibility()); // 17:20: not theirs
+    expect(notifications.notify).not.toHaveBeenCalled();
+    await at('2026-11-12T09:50:00.000Z', () => service.remindBeforeOvertimeEligibility()); // 15:20
+    expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'OVERTIME_REMINDER', message: expect.stringContaining('ends in 10 minutes (3:30 PM)'),
+    }));
+    notifications.notify.mockClear();
+    await at('2026-11-12T10:00:00.000Z', () => service.askToConfirmCheckout()); // 15:30
+    expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Confirm your check-out', message: expect.stringContaining('before 3:45 PM'),
+    }));
   });
 });

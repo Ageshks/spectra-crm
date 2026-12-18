@@ -4,12 +4,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Attendance, AttendanceStatus, NotificationType, OvertimeStatus, Prisma, Role } from '@prisma/client';
+import { Attendance, AttendanceStatus, EarlyStartStatus, NotificationType, OvertimeStatus, Prisma, Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.module';
 import { SETTING_KEYS } from '../../common/constants';
 import { SettingsService } from '../../common/settings/settings.module';
 import { AuthUser } from '../../common/types/auth.types';
-import { minutesOfDayInTz, todayDateString } from '../../common/utils/date.util';
+import { minutesOfDayInTz, minutesToTime, timeToMinutes, todayDateString } from '../../common/utils/date.util';
 import { isValidCoordinate } from '../../common/utils/geo.util';
 import {
   normalizePagination,
@@ -28,9 +28,9 @@ import {
 } from './dto/attendance.dto';
 import {
   activeCheckInWindow,
-  CHECKOUT_CONFIRM_DEADLINE_MINUTES,
-  CHECK_IN_WINDOWS_TEXT,
+  atLocalMinutes,
   checkInStatus,
+  checkInWindowsFor,
   checkOutPlan,
   clockAt,
   countedOvertimeMinutes,
@@ -38,6 +38,8 @@ import {
   overtimeWorkedUntil,
   REQUIRED_DAILY_MINUTES,
   regularMinutesBetween,
+  shiftFor,
+  windowLabel,
   workdayEndOn,
 } from './attendance-policy';
 
@@ -77,6 +79,9 @@ type AttendanceResponse = Omit<AttendanceRecord, 'overtimes'> & {
   overtimeEndsAt: Date | null;
   /** While checked in: last minute to check out in the app. */
   checkOutBy: Date | null;
+  /** The day's regular hours, HH:mm (09:00–17:30, or from an approved early start). */
+  shiftStart: string;
+  shiftEnd: string;
 };
 
 const overtimeMinutes = (
@@ -93,8 +98,9 @@ const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse
   const { overtimes = [], ...attendance } = record;
   const credit = creditForAttendance(attendance, overtimeMinutes(overtimes, OvertimeStatus.APPROVED));
   const plan = attendance.checkInTime && !attendance.checkOutTime
-    ? checkOutPlan(attendance.checkInTime, overtimes)
+    ? checkOutPlan(attendance.checkInTime, overtimes, attendance.shiftStartMinutes)
     : null;
+  const shift = shiftFor(attendance.shiftStartMinutes);
   return {
     ...attendance,
     employeeName,
@@ -105,6 +111,8 @@ const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse
     netOvertimeMinutes: credit.netOvertimeMinutes,
     overtimeEndsAt: plan?.overtimeEndsAt ?? null,
     checkOutBy: plan?.checkOutBy ?? null,
+    shiftStart: minutesToTime(shift.start),
+    shiftEnd: minutesToTime(shift.end),
   };
 };
 
@@ -148,16 +156,28 @@ export class AttendanceService {
     throw new ForbiddenException('Staff profile not found');
   }
 
+  /** Start (minutes after midnight) of an approved early start on `date`, or null. */
+  async approvedEarlyStart(
+    staff: { employeeId: string } | { managerId: string },
+    date: Date,
+  ): Promise<number | null> {
+    const request = await this.prisma.earlyStartRequest.findFirst({
+      where: { ...staff, date, status: EarlyStartStatus.APPROVED },
+      select: { startTime: true },
+    });
+    return request ? timeToMinutes(request.startTime) : null;
+  }
+
   async checkIn(dto: CheckInDto, actor: AuthUser): Promise<unknown> {
     const staff = await this.resolveStaff(actor);
     const now = new Date();
     if (!(await this.workingCalendar.isWorkingDate(todayDateString(now), actor.companyId))) {
       throw new BadRequestException('Today is marked as a non-working day in the working calendar');
     }
-    if (!activeCheckInWindow(now)) {
-      throw new BadRequestException(
-        `Check-in is closed. You can check in between ${CHECK_IN_WINDOWS_TEXT}.`,
-      );
+    const earlyStart = await this.approvedEarlyStart(staff, new Date(todayDateString(now)));
+    if (!activeCheckInWindow(now, earlyStart)) {
+      const windows = checkInWindowsFor(earlyStart).map(windowLabel).join(', ');
+      throw new BadRequestException(`Check-in is closed. You can check in between ${windows}.`);
     }
     // Check-in location is always captured so admins can see where staff
     // started from (Attendance → Open map), the same as at check-out.
@@ -178,6 +198,8 @@ export class AttendanceService {
     }
     const base = {
       checkInTime: now,
+      // The approved early start sets the whole day: hours, check-out, overtime.
+      shiftStartMinutes: earlyStart,
       checkInLatitude: dto.latitude,
       checkInLongitude: dto.longitude,
       status: AttendanceStatus.PRESENT,
@@ -224,13 +246,14 @@ export class AttendanceService {
     }
     // Reminders ask everyone to check out by 17:45. Someone who applied for
     // overtime and follows them would lose it, so hold them until then.
-    const { overtimeEndsAt } = checkOutPlan(record.checkInTime, record.overtimes ?? []);
+    const shift = shiftFor(record.shiftStartMinutes);
+    const { overtimeEndsAt } = checkOutPlan(record.checkInTime, record.overtimes ?? [], record.shiftStartMinutes);
     if (
       overtimeEndsAt && now < overtimeEndsAt &&
-      minutesOfDayInTz(now) <= CHECKOUT_CONFIRM_DEADLINE_MINUTES
+      minutesOfDayInTz(now) <= shift.checkOutBy
     ) {
       throw new BadRequestException(
-        `You applied for overtime until ${clockAt(overtimeEndsAt)}. Stay checked in and check out when you finish. If you are leaving early, check out after 5:45 PM.`,
+        `You applied for overtime until ${clockAt(overtimeEndsAt)}. Stay checked in and check out when you finish. If you are leaving early, check out after ${clockAt(atLocalMinutes(record.checkInTime, shift.checkOutBy))}.`,
       );
     }
     const updated = await this.closeAttendance(record, now, actor.companyId, {
@@ -255,7 +278,7 @@ export class AttendanceService {
    * already closed (e.g. by the 17:30 auto check-out racing a manual one).
    */
   async closeAttendance(
-    record: Pick<Attendance, 'id' | 'checkInTime' | 'status'>,
+    record: Pick<Attendance, 'id' | 'checkInTime' | 'status' | 'shiftStartMinutes'>,
     checkOutTime: Date,
     companyId: string | null | undefined,
     location?: { latitude?: number; longitude?: number },
@@ -273,8 +296,8 @@ export class AttendanceService {
     });
     const cappedCheckOut = overtime
       ? checkOutTime
-      : new Date(Math.min(checkOutTime.getTime(), workdayEndOn(record.checkInTime).getTime()));
-    const workingMinutes = regularMinutesBetween(record.checkInTime, cappedCheckOut);
+      : new Date(Math.min(checkOutTime.getTime(), workdayEndOn(record.checkInTime, record.shiftStartMinutes).getTime()));
+    const workingMinutes = regularMinutesBetween(record.checkInTime, cappedCheckOut, record.shiftStartMinutes);
     const minHalfDay = await this.settings.getNumber(
       SETTING_KEYS.MIN_HALF_DAY_MINUTES, 240, companyId ?? undefined,
     );
@@ -297,7 +320,9 @@ export class AttendanceService {
       await this.prisma.overtime.update({
         where: { id: overtime.id },
         data: {
-          workedMinutes: overtimeWorkedUntil(record.checkInTime, cappedCheckOut, overtime.durationMinutes),
+          workedMinutes: overtimeWorkedUntil(
+            record.checkInTime, cappedCheckOut, overtime.durationMinutes, record.shiftStartMinutes,
+          ),
         },
       });
     }
@@ -400,9 +425,14 @@ export class AttendanceService {
     return { recorded: updated.count > 0 };
   }
 
-  /** Whether check-in is open right now, plus the configured windows. */
-  checkInWindow(): unknown {
-    return checkInStatus(new Date());
+  /** Whether check-in is open right now, plus the windows (with today's approved early start). */
+  async checkInWindow(actor: AuthUser): Promise<unknown> {
+    const now = new Date();
+    const staff = actor.role === Role.EMPLOYEE || actor.role === Role.MANAGER
+      ? await this.resolveStaff(actor).catch(() => null)
+      : null;
+    const earlyStart = staff ? await this.approvedEarlyStart(staff, new Date(todayDateString(now))) : null;
+    return checkInStatus(now, earlyStart);
   }
 
   /**
@@ -507,6 +537,8 @@ export class AttendanceService {
         checkOutLocationSource: record?.checkOutLocationSource ?? null,
         checkOutLocationAt: record?.checkOutLocationAt ?? null,
         inProgress: open,
+        shiftStart: minutesToTime(shiftFor(record?.shiftStartMinutes).start),
+        shiftEnd: minutesToTime(shiftFor(record?.shiftStartMinutes).end),
         pendingOvertimeMinutes: pending,
         overtimes: dayOvertimes,
         ...credit,

@@ -12,11 +12,16 @@
  *   latest 15 minutes after its planned end (see checkOutPlan).
  * * The daily requirement is 8 h 30 min. Approved overtime first covers any
  *   shortfall of that day; only the remainder counts as overtime.
+ * * Early start: with an approved early check-in request the day starts
+ *   earlier, at any time before 9:00 chosen by the staff member. Check-in then also opens at that time for 30
+ *   minutes, and every time above moves with it: the 8 h 30 min day, the
+ *   15-minute check-out window and the overtime window (see shiftFor).
+ *   The start is stored on the attendance record (shiftStartMinutes).
  */
 import { minutesOfDayInTz, minutesToTime, startOfDayInTz, timeToMinutes } from '../../common/utils/date.util';
 
 export interface CheckInWindow {
-  label: 'morning' | 'afternoon';
+  label: 'early' | 'morning' | 'afternoon';
   /** Minutes since local midnight, inclusive. */
   start: number;
   /** Minutes since local midnight, inclusive. */
@@ -37,6 +42,35 @@ export const CHECKOUT_CONFIRM_DEADLINE_MINUTES = 17 * 60 + 45;
 /** Time allowed to check out after planned overtime ends (or is rejected). */
 export const CHECKOUT_GRACE_MINUTES = CHECKOUT_CONFIRM_DEADLINE_MINUTES - WORKDAY_END_MINUTES; // 15
 
+/** Length of the early check-in window that opens at an approved early start. */
+export const EARLY_CHECK_IN_WINDOW_MINUTES = 30;
+
+/** An early start can be any time before the regular 9:00 start. */
+export const isEarlyStartTime = (minutes: number): boolean =>
+  Number.isInteger(minutes) && minutes >= 0 && minutes < WORKDAY_START_MINUTES;
+
+export interface Shift {
+  /** Minutes since local midnight. */
+  start: number;
+  /** start + 8 h 30 min. */
+  end: number;
+  /** Last minute (inclusive) to confirm the check-out: end + 15 min. */
+  checkOutBy: number;
+}
+
+/** The working day for a start time (null: the regular 9:00 start). */
+export const shiftFor = (startMinutes?: number | null): Shift => {
+  const start = startMinutes ?? WORKDAY_START_MINUTES;
+  const end = start + REQUIRED_DAILY_MINUTES;
+  return { start, end, checkOutBy: end + CHECKOUT_GRACE_MINUTES };
+};
+
+export const earlyCheckInWindow = (startMinutes: number): CheckInWindow => ({
+  label: 'early',
+  start: startMinutes,
+  end: startMinutes + EARLY_CHECK_IN_WINDOW_MINUTES,
+});
+
 export const windowLabel = (window: CheckInWindow): string =>
   `${formatClock(window.start)}–${formatClock(window.end)}`;
 
@@ -51,35 +85,47 @@ export const formatClock = (minutes: number): string => {
 
 export const CHECK_IN_WINDOWS_TEXT = CHECK_IN_WINDOWS.map(windowLabel).join(' and ');
 
+/** Check-in windows of a day: the regular ones plus an approved early start. */
+export const checkInWindowsFor = (earlyStartMinutes?: number | null): CheckInWindow[] =>
+  earlyStartMinutes == null ? [...CHECK_IN_WINDOWS] : [earlyCheckInWindow(earlyStartMinutes), ...CHECK_IN_WINDOWS];
+
 /** The window `now` falls in, or null when check-in is closed. */
-export const activeCheckInWindow = (now: Date = new Date()): CheckInWindow | null => {
+export const activeCheckInWindow = (
+  now: Date = new Date(),
+  earlyStartMinutes?: number | null,
+): CheckInWindow | null => {
   const minute = minutesOfDayInTz(now);
-  return CHECK_IN_WINDOWS.find((window) => minute >= window.start && minute <= window.end) ?? null;
+  return checkInWindowsFor(earlyStartMinutes).find((window) => minute >= window.start && minute <= window.end) ?? null;
 };
 
 /** The instant at which `minutes` past local midnight falls on the day of `day`. */
 export const atLocalMinutes = (day: Date, minutes: number): Date =>
   new Date(startOfDayInTz(day).getTime() + minutes * 60_000);
 
-/** End of regular working time (17:30) on the day of `day`. */
-export const workdayEndOn = (day: Date): Date => atLocalMinutes(day, WORKDAY_END_MINUTES);
+/** End of regular working time (17:30, or 8 h 30 min after an early start) on the day of `day`. */
+export const workdayEndOn = (day: Date, shiftStartMinutes?: number | null): Date =>
+  atLocalMinutes(day, shiftFor(shiftStartMinutes).end);
 
-export const checkInStatus = (now: Date = new Date()) => {
+export const checkInStatus = (now: Date = new Date(), earlyStartMinutes?: number | null) => {
   const minute = minutesOfDayInTz(now);
-  const active = activeCheckInWindow(now);
-  const next = CHECK_IN_WINDOWS.find((window) => window.start > minute) ?? null;
+  const windows = checkInWindowsFor(earlyStartMinutes);
+  const active = activeCheckInWindow(now, earlyStartMinutes);
+  const next = windows.find((window) => window.start > minute) ?? null;
+  const shift = shiftFor(earlyStartMinutes);
   return {
     open: !!active,
     window: active?.label ?? null,
     closesAt: active ? atLocalMinutes(now, active.end + 1) : null,
     nextOpensAt: next ? atLocalMinutes(now, next.start) : null,
-    windows: CHECK_IN_WINDOWS.map((window) => ({
+    windows: windows.map((window) => ({
       label: window.label,
       start: minutesToTime(window.start),
       end: minutesToTime(window.end),
     })),
-    workdayStart: minutesToTime(WORKDAY_START_MINUTES),
-    workdayEnd: minutesToTime(WORKDAY_END_MINUTES),
+    /** Approved early start for today (HH:mm), or null. */
+    earlyStart: earlyStartMinutes == null ? null : minutesToTime(earlyStartMinutes),
+    workdayStart: minutesToTime(shift.start),
+    workdayEnd: minutesToTime(shift.end),
     requiredDailyMinutes: REQUIRED_DAILY_MINUTES,
     serverTime: now,
   };
@@ -125,10 +171,11 @@ export const computeDailyCredit = (
   };
 };
 
-/** Regular minutes between check-in and check-out, clipped to 09:00–17:30. */
-export const regularMinutesBetween = (checkIn: Date, checkOut: Date): number => {
-  const start = Math.max(checkIn.getTime(), atLocalMinutes(checkIn, WORKDAY_START_MINUTES).getTime());
-  const end = Math.min(checkOut.getTime(), workdayEndOn(checkIn).getTime());
+/** Regular minutes between check-in and check-out, clipped to the day's shift (09:00–17:30 by default). */
+export const regularMinutesBetween = (checkIn: Date, checkOut: Date, shiftStartMinutes?: number | null): number => {
+  const shift = shiftFor(shiftStartMinutes);
+  const start = Math.max(checkIn.getTime(), atLocalMinutes(checkIn, shift.start).getTime());
+  const end = Math.min(checkOut.getTime(), atLocalMinutes(checkIn, shift.end).getTime());
   return Math.max(0, Math.floor((end - start) / 60_000));
 };
 
@@ -136,6 +183,8 @@ export interface CreditableAttendance {
   checkInTime: Date | null;
   checkOutTime: Date | null;
   workingMinutes: number | null;
+  /** Approved early start of the day; null or missing: 9:00. */
+  shiftStartMinutes?: number | null;
 }
 
 /**
@@ -158,9 +207,10 @@ export const creditForAttendance = (
       creditedMinutes: Math.max(0, approvedOvertimeMinutes),
     };
   }
+  const shiftStart = attendance.shiftStartMinutes;
   const regular = attendance.checkOutTime
-    ? attendance.workingMinutes ?? regularMinutesBetween(attendance.checkInTime, attendance.checkOutTime)
-    : regularMinutesBetween(attendance.checkInTime, workdayEndOn(attendance.checkInTime));
+    ? attendance.workingMinutes ?? regularMinutesBetween(attendance.checkInTime, attendance.checkOutTime, shiftStart)
+    : regularMinutesBetween(attendance.checkInTime, workdayEndOn(attendance.checkInTime, shiftStart), shiftStart);
   return computeDailyCredit(regular, approvedOvertimeMinutes);
 };
 
@@ -174,8 +224,9 @@ export const overtimeWorkedUntil = (
   checkIn: Date,
   checkOut: Date,
   durationMinutes: number,
+  shiftStartMinutes?: number | null,
 ): number => {
-  const worked = Math.floor((checkOut.getTime() - workdayEndOn(checkIn).getTime()) / 60_000);
+  const worked = Math.floor((checkOut.getTime() - workdayEndOn(checkIn, shiftStartMinutes).getTime()) / 60_000);
   return Math.max(0, Math.min(worked, durationMinutes));
 };
 
@@ -205,7 +256,9 @@ export interface CheckOutPlan {
 export const checkOutPlan = (
   checkIn: Date,
   overtimes: readonly PlannedOvertime[],
+  shiftStartMinutes?: number | null,
 ): CheckOutPlan => {
+  const shift = shiftFor(shiftStartMinutes);
   const build = (by: Date, rest: Omit<CheckOutPlan, 'checkOutBy' | 'autoCloseFrom'>): CheckOutPlan => ({
     checkOutBy: by,
     // checkOutBy is inclusive to the end of that minute.
@@ -214,7 +267,7 @@ export const checkOutPlan = (
   });
   const active = overtimes.find((overtime) => overtime.status !== 'REJECTED');
   if (active) {
-    const end = Math.max(timeToMinutes(active.endTime), WORKDAY_END_MINUTES);
+    const end = Math.max(timeToMinutes(active.endTime), shift.end);
     const endsAt = atLocalMinutes(checkIn, end);
     return build(atLocalMinutes(checkIn, end + CHECKOUT_GRACE_MINUTES), {
       overtimeEndsAt: endsAt,
@@ -222,10 +275,10 @@ export const checkOutPlan = (
     });
   }
   const rejectedAt = Math.max(0, ...overtimes.map((overtime) => overtime.approvedAt?.getTime() ?? 0));
-  const standard = atLocalMinutes(checkIn, CHECKOUT_CONFIRM_DEADLINE_MINUTES).getTime();
+  const standard = atLocalMinutes(checkIn, shift.checkOutBy).getTime();
   return build(new Date(Math.max(standard, rejectedAt + CHECKOUT_GRACE_MINUTES * 60_000)), {
     overtimeEndsAt: null,
-    autoCheckOutAt: workdayEndOn(checkIn),
+    autoCheckOutAt: atLocalMinutes(checkIn, shift.end),
   });
 };
 

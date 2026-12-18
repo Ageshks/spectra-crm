@@ -1,5 +1,14 @@
 import { describe, expect, it } from '@jest/globals';
-import { activeCheckInWindow, computeDailyCredit, creditForAttendance, regularMinutesBetween } from './attendance-policy';
+import {
+  isEarlyStartTime,
+  activeCheckInWindow,
+  checkOutPlan,
+  computeDailyCredit,
+  creditForAttendance,
+  overtimeWorkedUntil,
+  regularMinutesBetween,
+  shiftFor,
+} from './attendance-policy';
 
 describe('attendance policy', () => {
   it('opens check-in only 09:00–09:30 and 13:30–14:15 IST', () => {
@@ -52,5 +61,55 @@ describe('attendance policy', () => {
     const open = { checkInTime: new Date('2026-12-08T04:00:00.000Z'), checkOutTime: null, workingMinutes: null }; // 09:30
     expect(creditForAttendance(open, 120)).toMatchObject({ shortfallMinutes: 30, overtimeUsedForShortfall: 30, netOvertimeMinutes: 90 });
     expect(creditForAttendance(null, 60)).toMatchObject({ overtimeUsedForShortfall: 0, netOvertimeMinutes: 60 });
+  });
+});
+
+describe('attendance policy with an approved early start (7:00)', () => {
+  const at = (ist: string) => new Date(`2026-12-21T${ist}:00.000+05:30`);
+  const early = 7 * 60;
+
+  it('opens check-in 7:00–7:30 as well as the regular windows', () => {
+    expect(activeCheckInWindow(at('06:59'), early)).toBeNull();
+    expect(activeCheckInWindow(at('07:00'), early)?.label).toBe('early');
+    expect(activeCheckInWindow(at('07:30'), early)?.label).toBe('early');
+    expect(activeCheckInWindow(at('07:31'), early)).toBeNull();
+    expect(activeCheckInWindow(at('09:10'), early)?.label).toBe('morning');
+    expect(activeCheckInWindow(at('07:00'))).toBeNull();
+  });
+
+  it('counts 8h 30m from 7:00, so the day ends at 3:30 PM', () => {
+    expect(shiftFor(early)).toEqual({ start: 420, end: 930, checkOutBy: 945 });
+    expect(regularMinutesBetween(at('07:05'), at('15:30'), early)).toBe(505);
+    expect(regularMinutesBetween(at('07:05'), at('17:30'), early)).toBe(505);
+    expect(regularMinutesBetween(at('06:50'), at('15:30'), early)).toBe(510);
+    expect(creditForAttendance({ checkInTime: at('07:00'), checkOutTime: null, workingMinutes: null, shiftStartMinutes: early }, 60))
+      .toMatchObject({ shortfallMinutes: 0, netOvertimeMinutes: 60 });
+  });
+
+  it('closes the day at 3:45 PM, recorded at 3:30 PM, and moves overtime with it', () => {
+    const plan = checkOutPlan(at('07:00'), [], early);
+    expect(plan.checkOutBy).toEqual(at('15:45'));
+    expect(plan.autoCheckOutAt).toEqual(at('15:30'));
+    const withOvertime = checkOutPlan(at('07:00'), [{ status: 'APPROVED', endTime: '17:00:00', approvedAt: null }], early);
+    expect(withOvertime.overtimeEndsAt).toEqual(at('17:00'));
+    expect(withOvertime.checkOutBy).toEqual(at('17:15'));
+    expect(overtimeWorkedUntil(at('07:00'), at('16:30'), 90, early)).toBe(60);
+  });
+
+  it('leaves the regular day unchanged without an early start', () => {
+    expect(shiftFor(null)).toEqual({ start: 540, end: 1050, checkOutBy: 1065 });
+    expect(checkOutPlan(at('09:00'), []).checkOutBy).toEqual(at('17:45'));
+  });
+});
+
+describe('early start times', () => {
+  it('accepts any minute before 9:00 and refuses 9:00 or later', () => {
+    expect(isEarlyStartTime(5 * 60 + 45)).toBe(true);
+    expect(isEarlyStartTime(8 * 60 + 59)).toBe(true);
+    expect(isEarlyStartTime(0)).toBe(true);
+    expect(isEarlyStartTime(9 * 60)).toBe(false);
+    expect(isEarlyStartTime(10 * 60)).toBe(false);
+    expect(isEarlyStartTime(-1)).toBe(false);
+    expect(isEarlyStartTime(7.5)).toBe(false);
   });
 });

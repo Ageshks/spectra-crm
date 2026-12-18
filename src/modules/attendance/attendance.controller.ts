@@ -51,10 +51,10 @@ export class AttendanceController {
 
   @Get('check-in-window')
   @Roles(Role.EMPLOYEE, Role.MANAGER, Role.ADMIN, Role.SUPER_ADMIN)
-  @ApiOperation({ summary: 'Whether check-in is open now (09:00–09:30, 13:30–14:15)' })
+  @ApiOperation({ summary: 'Whether check-in is open now (09:00–09:30, 13:30–14:15, plus an approved early start)' })
   @ResponseMessage('Check-in window retrieved')
-  checkInWindow() {
-    return this.attendance.checkInWindow();
+  checkInWindow(@CurrentUser() user: AuthUser) {
+    return this.attendance.checkInWindow(user);
   }
 
   @Get('monthly-report')

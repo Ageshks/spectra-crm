@@ -44,6 +44,7 @@ import { WorkOrdersModule } from './modules/work-orders/work-orders.module';
 import { WorkPhotosModule } from './modules/work-photos/work-photos.module';
 import { WorkingCalendarModule } from './modules/working-calendar/working-calendar.module';
 import { OfficeTasksModule } from './modules/office-tasks/office-tasks.module';
+import { EarlyStartsModule } from './modules/early-starts/early-starts.module';
 import { QueuesModule } from './queues/queues.module';
 
 @Module({
@@ -96,6 +97,7 @@ import { QueuesModule } from './queues/queues.module';
     WorkPhotosModule,
     WorkingCalendarModule,
     OfficeTasksModule,
+    EarlyStartsModule,
     UploadsModule,
   ],
   providers: [

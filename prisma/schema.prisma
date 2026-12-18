@@ -77,6 +77,13 @@ enum OfficeTaskStatus {
   COMPLETED
 }
 
+enum EarlyStartStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+}
+
 enum WorkTransferStatus {
   PENDING
   APPROVED
@@ -214,6 +221,8 @@ enum NotificationType {
   WORK_STATUS_UPDATED
   OFFICE_TASK_ASSIGNED
   OFFICE_TASK_UPDATED
+  EARLY_START_REQUESTED
+  EARLY_START_DECISION
 }
 
 enum ExportFormat {
@@ -257,6 +266,7 @@ model Company {
   officeTasks       OfficeTask[]
 
   @@index([isActive])
+  earlyStarts EarlyStartRequest[]
 }
 
 model User {
@@ -292,6 +302,7 @@ model User {
   serviceReportLocations     ServiceReportLocation[]  @relation("ReportLocationSubmittedBy")
   uploadedPhotos             WorkPhoto[]
   approvedOvertimes          Overtime[]               @relation("OvertimeApprovedBy")
+  decidedEarlyStarts         EarlyStartRequest[]      @relation("EarlyStartDecidedBy")
   approvedLeaves             Leave[]                  @relation("LeaveApprovedBy")
   reviewedExpenses           Expense[]                @relation("ExpenseReviewedBy")
   exportJobs                 ExportJob[]
@@ -422,6 +433,7 @@ model Employee {
   reports           ServiceReport[]
   attendances       Attendance[]
   overtimes         Overtime[]
+  earlyStarts       EarlyStartRequest[]
   leaves            Leave[]
   expenses          Expense[]
 
@@ -459,6 +471,7 @@ model Manager {
   workOrders  WorkOrder[]  @relation("WorkOrderManager")
   attendances Attendance[]
   overtimes   Overtime[]
+  earlyStarts EarlyStartRequest[]
 
   @@index([createdAt])
   @@index([companyId])
@@ -1003,6 +1016,9 @@ model Attendance {
   lastLongitude          Float?
   lastLocationAt         DateTime?
   workingMinutes    Int?
+  /// Approved early start of this day, minutes after local midnight (e.g.
+  /// 420 = 7:00). Null: the regular 9:00 start. Set at check-in.
+  shiftStartMinutes Int?
   status            AttendanceStatus @default(PRESENT)
   createdAt         DateTime         @default(now())
   updatedAt         DateTime         @updatedAt
@@ -1015,6 +1031,34 @@ model Attendance {
   @@unique([managerId, date])
   @@index([date])
   @@index([status])
+}
+
+/// A staff member's request to start a working day early (e.g. to travel to
+/// a distant site). Once approved, that day runs from startTime for 8 h 30 min.
+model EarlyStartRequest {
+  id           String           @id @default(uuid()) @db.Uuid
+  companyId    String           @db.Uuid
+  employeeId   String?          @db.Uuid
+  managerId    String?          @db.Uuid
+  date         DateTime         @db.Date
+  /// Local start time, HH:mm (06:00–08:30).
+  startTime    String           @db.VarChar(5)
+  reason       String?          @db.VarChar(500)
+  status       EarlyStartStatus @default(PENDING)
+  decidedById  String?          @db.Uuid
+  decidedAt    DateTime?
+  decisionNote String?          @db.VarChar(500)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  employee  Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  manager   Manager?  @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  decidedBy User?     @relation("EarlyStartDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+
+  @@index([companyId, status, date])
+  @@index([employeeId, date])
+  @@index([managerId, date])
 }
 
 model Overtime {
