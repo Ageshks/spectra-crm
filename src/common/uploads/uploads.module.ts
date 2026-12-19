@@ -38,31 +38,49 @@ export const validateImageFile = (
 };
 
 export const WORK_PHOTO_URL_PREFIX = '/uploads/work-photos/';
+/**
+ * Service photos are public (the catalogue is) and are served by the API
+ * itself, because the web server only forwards /api to the backend.
+ */
+export const serviceImageUrlPrefix = (apiPrefix = process.env.API_PREFIX ?? 'api/v1'): string =>
+  `/${apiPrefix.replace(/^\/+|\/+$/g, '')}/services/images/`;
+
+const uploadRoot = (storageRoot?: string): string =>
+  resolve(storageRoot ?? process.env.UPLOAD_STORAGE_DIR ?? join(process.cwd(), 'storage', 'uploads'));
 
 export const getWorkPhotoStorageDirectory = (storageRoot?: string): string =>
-  join(resolve(storageRoot ?? process.env.UPLOAD_STORAGE_DIR ?? join(process.cwd(), 'storage', 'uploads')), 'work-photos');
+  join(uploadRoot(storageRoot), 'work-photos');
 
-@Injectable()
-export class LocalWorkPhotoStorageService {
-  private readonly storageDirectory: string;
+export const getServiceImageStorageDirectory = (storageRoot?: string): string =>
+  join(uploadRoot(storageRoot), 'service-images');
 
-  constructor(config: ConfigService) {
-    this.storageDirectory = getWorkPhotoStorageDirectory(
-      config.get<string>('UPLOAD_STORAGE_DIR'),
-    );
+/**
+ * Keeps images on the server's own storage volume, served under a fixed
+ * /uploads/<folder>/ path. Images are re-encoded as JPEG and shrunk to fit
+ * the given size, so the original upload is never stored as sent.
+ */
+abstract class LocalImageStorage {
+  protected constructor(
+    private readonly storageDirectory: string,
+    private readonly urlPrefix: string,
+    private readonly maxDimension: number,
+  ) {}
+
+  protected get prefix(): string {
+    return this.urlPrefix;
   }
 
   async save(file: Express.Multer.File): Promise<UploadedImage> {
     const { data, info } = await sharp(file.buffer)
       .rotate()
-      .resize(1920, 1920, { fit: 'inside', withoutEnlargement: true })
+      .resize(this.maxDimension, this.maxDimension, { fit: 'inside', withoutEnlargement: true })
       .jpeg({ quality: 82, mozjpeg: true })
       .toBuffer({ resolveWithObject: true });
     const fileName = `${randomUUID()}.jpg`;
     await mkdir(this.storageDirectory, { recursive: true, mode: 0o750 });
     await writeFile(join(this.storageDirectory, fileName), data, { flag: 'wx', mode: 0o640 });
 
-    const imageUrl = `${WORK_PHOTO_URL_PREFIX}${fileName}`;
+    const imageUrl = `${this.urlPrefix}${fileName}`;
     return {
       imageUrl,
       thumbnailUrl: imageUrl,
@@ -74,27 +92,8 @@ export class LocalWorkPhotoStorageService {
     };
   }
 
-  async delete(imageUrl: string): Promise<void> {
-    let pathname = imageUrl;
-    if (/^https?:\/\//i.test(imageUrl)) {
-      try {
-        pathname = new URL(imageUrl).pathname;
-      } catch {
-        return;
-      }
-    }
-    if (!pathname.startsWith(WORK_PHOTO_URL_PREFIX)) return;
-
-    const fileName = decodeURIComponent(pathname.slice(WORK_PHOTO_URL_PREFIX.length));
-    if (!fileName || basename(fileName) !== fileName) return;
-    try {
-      await unlink(join(this.storageDirectory, fileName));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-  }
-
-  async read(imageUrl: string): Promise<Buffer | null> {
+  /** The stored file name for a URL this storage handed out, otherwise null. */
+  private fileNameOf(imageUrl: string): string | null {
     let pathname = imageUrl;
     if (/^https?:\/\//i.test(imageUrl)) {
       try {
@@ -103,15 +102,59 @@ export class LocalWorkPhotoStorageService {
         return null;
       }
     }
-    if (!pathname.startsWith(WORK_PHOTO_URL_PREFIX)) return null;
-    const fileName = decodeURIComponent(pathname.slice(WORK_PHOTO_URL_PREFIX.length));
+    if (!pathname.startsWith(this.urlPrefix)) return null;
+    const fileName = decodeURIComponent(pathname.slice(this.urlPrefix.length));
     if (!fileName || basename(fileName) !== fileName) return null;
+    return fileName;
+  }
+
+  owns(imageUrl: string | null | undefined): boolean {
+    return !!imageUrl && this.fileNameOf(imageUrl) !== null;
+  }
+
+  async delete(imageUrl: string): Promise<void> {
+    const fileName = this.fileNameOf(imageUrl);
+    if (!fileName) return;
+    try {
+      await unlink(join(this.storageDirectory, fileName));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  async read(imageUrl: string): Promise<Buffer | null> {
+    const fileName = this.fileNameOf(imageUrl);
+    if (!fileName) return null;
     try {
       return await readFile(join(this.storageDirectory, fileName));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     }
+  }
+}
+
+@Injectable()
+export class LocalWorkPhotoStorageService extends LocalImageStorage {
+  constructor(config: ConfigService) {
+    super(getWorkPhotoStorageDirectory(config.get<string>('UPLOAD_STORAGE_DIR')), WORK_PHOTO_URL_PREFIX, 1920);
+  }
+}
+
+@Injectable()
+export class LocalServiceImageStorageService extends LocalImageStorage {
+  constructor(config: ConfigService) {
+    super(
+      getServiceImageStorageDirectory(config.get<string>('UPLOAD_STORAGE_DIR')),
+      serviceImageUrlPrefix(config.get<string>('API_PREFIX') ?? undefined),
+      1600,
+    );
+  }
+
+  /** The stored photo for a file name from a service image link, or null. */
+  readFile(fileName: string): Promise<Buffer | null> {
+    if (!/^[0-9a-f-]{36}\.jpg$/i.test(fileName)) return Promise.resolve(null);
+    return this.read(`${this.prefix}${fileName}`);
   }
 }
 
@@ -236,7 +279,7 @@ export class CloudinaryService {
 
 @Global()
 @Module({
-  providers: [CloudinaryService, LocalWorkPhotoStorageService],
-  exports: [CloudinaryService, LocalWorkPhotoStorageService],
+  providers: [CloudinaryService, LocalWorkPhotoStorageService, LocalServiceImageStorageService],
+  exports: [CloudinaryService, LocalWorkPhotoStorageService, LocalServiceImageStorageService],
 })
 export class UploadsModule {}

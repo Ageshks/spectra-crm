@@ -32,7 +32,7 @@ const setup = () => {
   return {
     prisma,
     categories: new ServiceCategoriesService(prisma as never, audit as never),
-    services: new ServicesService(prisma as never, audit as never),
+    services: new ServicesService(prisma as never, audit as never, {} as never),
   };
 };
 

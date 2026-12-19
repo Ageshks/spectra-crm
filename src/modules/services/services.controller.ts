@@ -1,5 +1,8 @@
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
+import type { Response } from 'express';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBearerAuth, ApiBody, ApiConsumes, ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
+import { memoryStorage } from 'multer';
 import { Role } from '@prisma/client';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
@@ -21,6 +24,20 @@ export class ServicesController {
   @ResponseMessage('Services retrieved')
   list(@Query() query: ListServicesDto) {
     return this.services.list({ ...query, isActive: query.isActive ?? true });
+  }
+
+  @Public()
+  @Get('images/:file')
+  @ApiParam({ name: 'file', example: '6f1c….jpg' })
+  @ApiOperation({ summary: 'Read a service photo (public)' })
+  async image(@Param('file') file: string, @Res() response: Response) {
+    const data = await this.services.readImage(file);
+    response
+      .status(200)
+      .set('Content-Type', 'image/jpeg')
+      .set('Cache-Control', 'public, max-age=604800, immutable')
+      .set('Cross-Origin-Resource-Policy', 'cross-origin')
+      .send(data);
   }
 
   @Post()
@@ -50,6 +67,31 @@ export class ServicesController {
     @Body() dto: UpdateServiceDto,
   ) {
     return this.services.update(id, dto, user);
+  }
+
+  @Post(':id/image')
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
+  @UseInterceptors(FileInterceptor('image', { storage: memoryStorage(), limits: { fileSize: ServicesService.MAX_IMAGE_BYTES, files: 1 } }))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { image: { type: 'string', format: 'binary' } }, required: ['image'] } })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiOperation({ summary: 'Upload or replace the service photo (JPEG/PNG/WEBP, max 5 MB)' })
+  @ResponseMessage('Service photo saved')
+  setImage(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFile() file: Express.Multer.File | undefined,
+  ) {
+    return this.services.setImage(id, file, user);
+  }
+
+  @Delete(':id/image')
+  @Roles(Role.ADMIN, Role.MANAGER, Role.SUPER_ADMIN)
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiOperation({ summary: 'Remove the service photo' })
+  @ResponseMessage('Service photo removed')
+  removeImage(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.services.removeImage(id, user);
   }
 
   @Patch(':id/status')

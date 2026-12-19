@@ -21,7 +21,7 @@ RUN npm ci --omit=dev && npx prisma generate && npm cache clean --force \
 COPY --from=build --chown=app:app /app/dist ./dist
 COPY --from=build --chown=app:app /app/node_modules ./node_modules
 COPY --chown=app:app docker-entrypoint.sh ./docker-entrypoint.sh
-RUN mkdir -p /app/storage/uploads/work-photos && chown -R app:app /app/storage \
+RUN mkdir -p /app/storage/uploads/work-photos /app/storage/uploads/service-images && chown -R app:app /app/storage \
   && chmod +x ./docker-entrypoint.sh
 USER app
 EXPOSE 3000

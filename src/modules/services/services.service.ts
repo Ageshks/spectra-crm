@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { Prisma, Role } from '@prisma/client';
 import { AuthUser } from '../../common/types/auth.types';
 import { AuditService } from '../../common/audit/audit.module';
+import { LocalServiceImageStorageService, validateImageFile } from '../../common/uploads/uploads.module';
 import {
   normalizePagination,
   paginated,
@@ -16,7 +17,11 @@ export class ServicesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly images: LocalServiceImageStorageService,
   ) {}
+
+  /** Largest service photo accepted before it is shrunk and saved. */
+  static readonly MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
   async list(query: ListServicesDto): Promise<PaginatedResult<unknown>> {
     const { skip, take, page, limit, sortBy, sortOrder, search } = normalizePagination(query);
@@ -122,6 +127,7 @@ export class ServicesService {
       include: { category: { select: { id: true, name: true, parent: { select: { id: true, name: true } } } } },
     });
 
+    if (dto.image !== undefined && dto.image !== existing.image) await this.discardImage(existing.image);
     await this.audit.log({
       action: 'UPDATE_SERVICE',
       module: 'services',
@@ -167,6 +173,7 @@ export class ServicesService {
       return { id, deleted: false, deactivated: true };
     }
     await this.prisma.service.delete({ where: { id } });
+    await this.discardImage(existing.image);
     await this.audit.log({
       action: 'DELETE_SERVICE',
       module: 'services',
@@ -176,6 +183,74 @@ export class ServicesService {
       oldValues: { name: existing.name },
     });
     return { id, deleted: true };
+  }
+
+  async setImage(id: string, file: Express.Multer.File | undefined, actor: AuthUser): Promise<unknown> {
+    if (!file) throw new BadRequestException('Choose a photo to upload');
+    validateImageFile(file, ServicesService.MAX_IMAGE_BYTES);
+    const existing = await this.findOwned(id, actor);
+    let saved;
+    try {
+      saved = await this.images.save(file);
+    } catch {
+      throw new BadRequestException('This file could not be read as an image');
+    }
+    const service = await this.prisma.service.update({
+      where: { id },
+      data: { image: saved.imageUrl },
+      include: { category: { select: { id: true, name: true, parent: { select: { id: true, name: true } } } } },
+    });
+    if (existing.image !== saved.imageUrl) await this.discardImage(existing.image);
+    await this.audit.log({
+      action: 'UPDATE_SERVICE_IMAGE',
+      module: 'services',
+      entity: 'Service',
+      entityId: id,
+      userId: actor.id,
+      oldValues: { image: existing.image },
+      newValues: { image: saved.imageUrl },
+    });
+    return service;
+  }
+
+  /** Bytes of a stored service photo for the public image link, or 404. */
+  async readImage(fileName: string): Promise<Buffer> {
+    const data = await this.images.readFile(fileName);
+    if (!data) throw new NotFoundException('Photo not found');
+    return data;
+  }
+
+  async removeImage(id: string, actor: AuthUser): Promise<unknown> {
+    const existing = await this.findOwned(id, actor);
+    const service = await this.prisma.service.update({
+      where: { id },
+      data: { image: null },
+      include: { category: { select: { id: true, name: true, parent: { select: { id: true, name: true } } } } },
+    });
+    await this.discardImage(existing.image);
+    await this.audit.log({
+      action: 'REMOVE_SERVICE_IMAGE',
+      module: 'services',
+      entity: 'Service',
+      entityId: id,
+      userId: actor.id,
+      oldValues: { image: existing.image },
+    });
+    return service;
+  }
+
+  private async findOwned(id: string, actor: AuthUser) {
+    const existing = await this.prisma.service.findFirst({
+      where: { id, ...(actor.role === Role.SUPER_ADMIN ? {} : { companyId: actor.companyId ?? '__none__' }) },
+    });
+    if (!existing) throw new NotFoundException('Service not found');
+    return existing;
+  }
+
+  /** Deletes a photo file this server stored; links to elsewhere are left alone. */
+  private async discardImage(image: string | null | undefined): Promise<void> {
+    if (!image || !this.images.owns(image)) return;
+    await this.images.delete(image).catch(() => undefined);
   }
 
   private async assertSubcategory(id: string, companyId: string): Promise<void> {
