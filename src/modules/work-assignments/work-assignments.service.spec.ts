@@ -48,7 +48,7 @@ describe('WorkAssignmentsService mobile contracts', () => {
     const audit = { log: jest.fn().mockResolvedValue(undefined) };
     const notifications = {
       notify: jest.fn().mockResolvedValue('n-1'),
-      notifyMany: jest.fn().mockResolvedValue(undefined),
+      notifyMany: jest.fn().mockResolvedValue(undefined), notifyCustomerOfTechnicians: jest.fn().mockResolvedValue(undefined),
       notifyCompanyRoles: jest.fn().mockResolvedValue(undefined),
     };
     const bookings = { syncStatus: jest.fn().mockResolvedValue(undefined) };
@@ -109,7 +109,7 @@ describe('WorkAssignmentsService mobile contracts', () => {
       ),
     };
     const audit = { log: jest.fn().mockResolvedValue(undefined) };
-    const notifications = { notifyMany: jest.fn().mockResolvedValue(undefined) };
+    const notifications = { notifyMany: jest.fn().mockResolvedValue(undefined), notifyCustomerOfTechnicians: jest.fn().mockResolvedValue(undefined) };
     const service = new WorkAssignmentsService(
       prisma as never,
       audit as never,

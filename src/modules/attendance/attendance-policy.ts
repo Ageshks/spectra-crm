@@ -17,11 +17,19 @@
  *   minutes, and every time above moves with it: the 8 h 30 min day, the
  *   15-minute check-out window and the overtime window (see shiftFor).
  *   The start is stored on the attendance record (shiftStartMinutes).
+ * * Special check-in over dates: with an approved request for a range of
+ *   dates without a start time, staff may check in at any time until 3:00 PM
+ *   on each of those days. Their day starts at that check-in minute (stored
+ *   as shiftStartMinutes), so the 8 h 30 min day, the check-out window and
+ *   the overtime window run from it.
+ * * Temp staff (designation "Temp Staff", or an SGPLTEMP employee number)
+ *   have no check-in windows: they can check in at any time from 9:00 to
+ *   17:30. Their day is otherwise the regular one.
  */
 import { minutesOfDayInTz, minutesToTime, startOfDayInTz, timeToMinutes } from '../../common/utils/date.util';
 
 export interface CheckInWindow {
-  label: 'early' | 'morning' | 'afternoon';
+  label: 'early' | 'special' | 'temp' | 'morning' | 'afternoon';
   /** Minutes since local midnight, inclusive. */
   start: number;
   /** Minutes since local midnight, inclusive. */
@@ -44,6 +52,33 @@ export const CHECKOUT_GRACE_MINUTES = CHECKOUT_CONFIRM_DEADLINE_MINUTES - WORKDA
 
 /** Length of the early check-in window that opens at an approved early start. */
 export const EARLY_CHECK_IN_WINDOW_MINUTES = 30;
+
+/** Temp staff check in at any time from 9:00 to 17:30. */
+export const TEMP_STAFF_CHECK_IN_WINDOW: CheckInWindow = { label: 'temp', start: 9 * 60, end: 17 * 60 + 30 };
+
+/** Temp staff: designation "Temp Staff" or an SGPLTEMP employee number. */
+export const isTempStaff = (employee: {
+  employeeNo?: string | null;
+  designation?: string | null;
+  designationName?: string | null;
+} | null | undefined): boolean => {
+  if (!employee) return false;
+  const named = (value?: string | null) => (value ?? '').trim().toLowerCase() === 'temp staff';
+  return named(employee.designationName) || named(employee.designation)
+    || (employee.employeeNo ?? '').toUpperCase().startsWith('SGPLTEMP');
+};
+
+/** Latest check-in on a special check-in day (3:00 PM), so the day ends the same night. */
+export const LATEST_SPECIAL_CHECK_IN_MINUTES = 15 * 60;
+
+/** After this minute nobody can check in any more that day (absences are marked then). */
+export const CHECK_IN_CLOSES_FOR_THE_DAY_MINUTES = LATEST_SPECIAL_CHECK_IN_MINUTES;
+
+/**
+ * The day's approved start: minutes after midnight for an early start,
+ * 'any' for a special check-in day (check in at any time), null: regular.
+ */
+export type ApprovedStart = number | 'any' | null | undefined;
 
 /** An early start can be any time before the regular 9:00 start. */
 export const isEarlyStartTime = (minutes: number): boolean =>
@@ -85,17 +120,36 @@ export const formatClock = (minutes: number): string => {
 
 export const CHECK_IN_WINDOWS_TEXT = CHECK_IN_WINDOWS.map(windowLabel).join(' and ');
 
-/** Check-in windows of a day: the regular ones plus an approved early start. */
-export const checkInWindowsFor = (earlyStartMinutes?: number | null): CheckInWindow[] =>
-  earlyStartMinutes == null ? [...CHECK_IN_WINDOWS] : [earlyCheckInWindow(earlyStartMinutes), ...CHECK_IN_WINDOWS];
+export const specialCheckInWindow: CheckInWindow = { label: 'special', start: 0, end: LATEST_SPECIAL_CHECK_IN_MINUTES };
+
+/**
+ * Check-in windows of a day: the regular ones plus an approved early start,
+ * or the whole special day. Temp staff have 9:00–17:30 in place of the
+ * regular windows (and, on a special day, also until 17:30).
+ */
+export const checkInWindowsFor = (approved?: ApprovedStart, tempStaff = false): CheckInWindow[] => {
+  if (approved === 'any') {
+    return tempStaff ? [{ ...specialCheckInWindow, end: TEMP_STAFF_CHECK_IN_WINDOW.end }] : [specialCheckInWindow];
+  }
+  const regular = tempStaff ? [TEMP_STAFF_CHECK_IN_WINDOW] : [...CHECK_IN_WINDOWS];
+  return approved == null ? regular : [earlyCheckInWindow(approved), ...regular];
+};
+
+/**
+ * The start of the day for a check-in at `now`: the approved early start, the
+ * check-in minute itself on a special day, null (9:00) otherwise.
+ */
+export const shiftStartForCheckIn = (now: Date, approved?: ApprovedStart): number | null =>
+  approved === 'any' ? minutesOfDayInTz(now) : approved ?? null;
 
 /** The window `now` falls in, or null when check-in is closed. */
 export const activeCheckInWindow = (
   now: Date = new Date(),
-  earlyStartMinutes?: number | null,
+  approved?: ApprovedStart,
+  tempStaff = false,
 ): CheckInWindow | null => {
   const minute = minutesOfDayInTz(now);
-  return checkInWindowsFor(earlyStartMinutes).find((window) => minute >= window.start && minute <= window.end) ?? null;
+  return checkInWindowsFor(approved, tempStaff).find((window) => minute >= window.start && minute <= window.end) ?? null;
 };
 
 /** The instant at which `minutes` past local midnight falls on the day of `day`. */
@@ -106,12 +160,14 @@ export const atLocalMinutes = (day: Date, minutes: number): Date =>
 export const workdayEndOn = (day: Date, shiftStartMinutes?: number | null): Date =>
   atLocalMinutes(day, shiftFor(shiftStartMinutes).end);
 
-export const checkInStatus = (now: Date = new Date(), earlyStartMinutes?: number | null) => {
+export const checkInStatus = (now: Date = new Date(), approved?: ApprovedStart, tempStaff = false) => {
   const minute = minutesOfDayInTz(now);
-  const windows = checkInWindowsFor(earlyStartMinutes);
-  const active = activeCheckInWindow(now, earlyStartMinutes);
+  const windows = checkInWindowsFor(approved, tempStaff);
+  const active = activeCheckInWindow(now, approved, tempStaff);
   const next = windows.find((window) => window.start > minute) ?? null;
-  const shift = shiftFor(earlyStartMinutes);
+  const earlyStartMinutes = typeof approved === 'number' ? approved : null;
+  // A special day starts at the check-in; until then show it as starting now.
+  const shift = shiftFor(approved === 'any' ? Math.min(minute, LATEST_SPECIAL_CHECK_IN_MINUTES) : earlyStartMinutes);
   return {
     open: !!active,
     window: active?.label ?? null,
@@ -124,6 +180,10 @@ export const checkInStatus = (now: Date = new Date(), earlyStartMinutes?: number
     })),
     /** Approved early start for today (HH:mm), or null. */
     earlyStart: earlyStartMinutes == null ? null : minutesToTime(earlyStartMinutes),
+    /** Approved special check-in today: check in any time until this (HH:mm), or null. */
+    specialCheckInUntil: approved === 'any' ? minutesToTime(windows[0].end) : null,
+    /** Temp staff: check in at any time from 9:00 to 17:30. */
+    tempStaff,
     workdayStart: minutesToTime(shift.start),
     workdayEnd: minutesToTime(shift.end),
     requiredDailyMinutes: REQUIRED_DAILY_MINUTES,

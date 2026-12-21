@@ -367,6 +367,7 @@ export class WorkTransfersService {
         referenceId: workOrder.id,
       },
     ]);
+    await this.notifications.notifyCustomerOfTechnicians(workOrder.id, [target.id], true);
     return transfer;
   }
 
@@ -493,6 +494,7 @@ export class WorkTransfersService {
       ...transfer,
       toEmployee: { user: { id: eligibleTarget.user.id } },
     }, actor, true, dto.note);
+    await this.notifications.notifyCustomerOfTechnicians(transfer.workOrderId, [targetEmployeeId], true);
     return approved;
   }
 

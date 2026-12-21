@@ -234,6 +234,7 @@ export class WorkOrdersService {
       referenceType: 'workOrder',
       referenceId: workOrder.id,
     })));
+    await this.notifications.notifyCustomerOfTechnicians(workOrder.id, employeeIds);
 
     return workOrder;
   }

@@ -313,10 +313,12 @@ export class OvertimeService {
     });
     // Once checked in the day's start is on the record; before that, an
     // approved early start for today decides.
-    const shiftStart = attendance?.checkInTime ? attendance.shiftStartMinutes : await this.attendance.approvedEarlyStart(
+    // A special check-in day has no start until the check-in itself.
+    const approved = attendance?.checkInTime ? attendance.shiftStartMinutes : await this.attendance.approvedEarlyStart(
       owner.employeeId ? { employeeId: owner.employeeId } : { managerId: owner.managerId! },
       new Date(`${today}T00:00:00.000Z`),
     );
+    const shiftStart = typeof approved === 'number' ? approved : null;
     const ongoingWork = await this.hasOvertimeWork(owner, now, shiftStart);
     const window = overtimeApplyWindow(shiftStart);
     const eligibleAt = atLocalMinutes(now, window.start);

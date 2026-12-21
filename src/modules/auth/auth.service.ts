@@ -26,7 +26,7 @@ import {
 import { TokenService, TokenPair } from './token.service';
 
 export interface AuthResult {
-  user: SafeUser & { customerId?: string; employeeId?: string; managerId?: string };
+  user: SafeUser & { customerId?: string; employeeId?: string; employeeNo?: string; managerId?: string };
   tokens: TokenPair;
 }
 
@@ -177,6 +177,7 @@ export class AuthService {
         ...pickUser(user),
         customerId: user.customer?.id,
         employeeId: user.employee?.id,
+        employeeNo: user.employee?.employeeNo ?? undefined,
         managerId: user.manager?.id,
         lastLoginAt: new Date(),
       },

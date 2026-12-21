@@ -4,12 +4,15 @@ import { LeaveStatus, NotificationType, Role } from '@prisma/client';
 import { todayDateString } from '../../common/utils/date.util';
 import { PrismaService } from '../../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { isTempStaff } from './attendance-policy';
 import { WorkingCalendarService } from '../working-calendar/working-calendar.service';
 
 interface PendingStaff {
   userId: string;
   name: string;
   companyId: string;
+  /** Temp staff check in at any time from 9:00 to 17:30. */
+  tempStaff: boolean;
 }
 
 /**
@@ -52,7 +55,10 @@ export class AttendanceRemindersService {
           },
         ],
       },
-      select: { id: true, firstName: true, lastName: true, companyId: true },
+      select: {
+        id: true, firstName: true, lastName: true, companyId: true, role: true,
+        employee: { select: { employeeNo: true, designation: true, designationRecord: { select: { name: true } } } },
+      },
     });
     const workingByCompany = new Map<string, boolean>();
     const result: PendingStaff[] = [];
@@ -62,21 +68,28 @@ export class AttendanceRemindersService {
         workingByCompany.set(companyId, await this.workingCalendar.isWorkingDate(today, companyId));
       }
       if (!workingByCompany.get(companyId)) continue;
-      result.push({ userId: user.id, name: `${user.firstName} ${user.lastName}`.trim(), companyId });
+      const tempStaff = user.role === Role.EMPLOYEE && isTempStaff(
+        user.employee && { ...user.employee, designationName: user.employee.designationRecord?.name },
+      );
+      result.push({ userId: user.id, name: `${user.firstName} ${user.lastName}`.trim(), companyId, tempStaff });
     }
     return result;
   }
 
   @Cron('0 9 * * *', { name: 'attendance-morning-window-open', timeZone: 'Asia/Kolkata' })
   async morningWindowOpen(): Promise<void> {
-    await this.remind('Check-in is open', 'Morning check-in is open until 9:30 AM. Open the app to check in.');
+    await this.remind('Check-in is open', 'Morning check-in is open until 9:30 AM. Open the app to check in.', {
+      tempStaff: 'Check-in is open until 5:30 PM. Open the app to check in.',
+    });
   }
 
   @Cron('30 13 * * *', { name: 'attendance-afternoon-window-open', timeZone: 'Asia/Kolkata' })
   async afternoonWindowOpen(): Promise<void> {
+    // Temp staff already know they can check in until 5:30 PM.
     await this.remind(
       'Afternoon check-in is open',
       'You have not checked in today. Afternoon check-in is open until 2:15 PM.',
+      { tempStaff: null },
     );
   }
 
@@ -84,7 +97,8 @@ export class AttendanceRemindersService {
   @Cron('31 9 * * *', { name: 'attendance-missed-morning-summary', timeZone: 'Asia/Kolkata' })
   async missedMorningSummary(): Promise<void> {
     try {
-      const pending = await this.staffNotCheckedIn();
+      // Temp staff can still check in until 5:30 PM, so they have not missed anything.
+      const pending = (await this.staffNotCheckedIn()).filter((staff) => !staff.tempStaff);
       const byCompany = new Map<string, string[]>();
       for (const staff of pending) {
         byCompany.set(staff.companyId, [...(byCompany.get(staff.companyId) ?? []), staff.name]);
@@ -106,14 +120,17 @@ export class AttendanceRemindersService {
     }
   }
 
-  private async remind(title: string, message: string): Promise<void> {
+  /** options.tempStaff: their message, or null to skip temp staff. */
+  private async remind(title: string, message: string, options: { tempStaff?: string | null } = {}): Promise<void> {
     try {
       const pending = await this.staffNotCheckedIn();
       for (const staff of pending) {
+        const text = staff.tempStaff && options.tempStaff !== undefined ? options.tempStaff : message;
+        if (text === null) continue;
         await this.notifications.notify({
           userId: staff.userId,
           title,
-          message,
+          message: text,
           type: NotificationType.ATTENDANCE_REMINDER,
           referenceType: 'attendance',
         });

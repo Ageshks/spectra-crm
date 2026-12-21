@@ -146,7 +146,7 @@ describe('WorkTransfersService employee request contract', () => {
     const service = new WorkTransfersService(
       prisma as never,
       { log: jest.fn().mockResolvedValue(undefined) } as never,
-      { notifyMany: jest.fn().mockResolvedValue(undefined) } as never,
+      { notifyMany: jest.fn().mockResolvedValue(undefined), notifyCustomerOfTechnicians: jest.fn().mockResolvedValue(undefined) } as never,
     );
 
     await service.reassign(
@@ -229,7 +229,7 @@ describe('WorkTransfersService employee request contract', () => {
       user: { findMany: jest.fn().mockResolvedValue([]) },
     };
     const audit = { log: jest.fn().mockResolvedValue(undefined) };
-    const notifications = { notifyMany: jest.fn().mockResolvedValue(undefined) };
+    const notifications = { notifyMany: jest.fn().mockResolvedValue(undefined), notifyCustomerOfTechnicians: jest.fn().mockResolvedValue(undefined) };
     const service = new WorkTransfersService(prisma as never, audit as never, notifications as never);
     const actor = {
       id: 'source-user',
@@ -304,7 +304,7 @@ describe('WorkTransfersService employee request contract', () => {
     const service = new WorkTransfersService(
       prisma as never,
       { log: jest.fn().mockResolvedValue(undefined) } as never,
-      { notifyMany: jest.fn().mockResolvedValue(undefined) } as never,
+      { notifyMany: jest.fn().mockResolvedValue(undefined), notifyCustomerOfTechnicians: jest.fn().mockResolvedValue(undefined) } as never,
     );
 
     await service.request(
@@ -370,7 +370,7 @@ describe('WorkTransfersService employee request contract', () => {
     const service = new WorkTransfersService(
       prisma as never,
       { log: jest.fn().mockResolvedValue(undefined) } as never,
-      { notifyMany: jest.fn().mockResolvedValue(undefined) } as never,
+      { notifyMany: jest.fn().mockResolvedValue(undefined), notifyCustomerOfTechnicians: jest.fn().mockResolvedValue(undefined) } as never,
     );
 
     await service.decide(
@@ -439,7 +439,7 @@ describe('WorkTransfersService employee request contract', () => {
     const service = new WorkTransfersService(
       prisma as never,
       { log: jest.fn() } as never,
-      { notifyMany: jest.fn() } as never,
+      { notifyMany: jest.fn(), notifyCustomerOfTechnicians: jest.fn() } as never,
     );
 
     await expect(service.request(

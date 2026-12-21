@@ -9,6 +9,7 @@ import {
   NotificationType,
   Prisma,
   Role,
+  WorkAssignmentStatus,
 } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.module';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -75,14 +76,19 @@ const bookingInclude = {
           user: { select: { firstName: true, lastName: true } },
         },
       },
+      // Technicians still on the job; the customer app shows them with a
+      // call button, so their phone number is included.
       assignments: {
+        where: { status: { notIn: [WorkAssignmentStatus.CANCELLED, WorkAssignmentStatus.TRANSFERRED] } },
+        orderBy: { assignedAt: 'asc' as const },
         select: {
+          status: true,
           employee: {
             select: {
               id: true,
               employeeNo: true,
               designation: true,
-              user: { select: { firstName: true, lastName: true } },
+              user: { select: { firstName: true, lastName: true, phone: true } },
             },
           },
         },

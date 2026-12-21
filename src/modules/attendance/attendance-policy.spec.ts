@@ -2,12 +2,15 @@ import { describe, expect, it } from '@jest/globals';
 import {
   isEarlyStartTime,
   activeCheckInWindow,
+  checkInStatus,
   checkOutPlan,
   computeDailyCredit,
   creditForAttendance,
+  isTempStaff,
   overtimeWorkedUntil,
   regularMinutesBetween,
   shiftFor,
+  shiftStartForCheckIn,
 } from './attendance-policy';
 
 describe('attendance policy', () => {
@@ -111,5 +114,57 @@ describe('early start times', () => {
     expect(isEarlyStartTime(10 * 60)).toBe(false);
     expect(isEarlyStartTime(-1)).toBe(false);
     expect(isEarlyStartTime(7.5)).toBe(false);
+  });
+});
+
+describe('special check-in days', () => {
+  it('lets staff check in at any time until 3:00 PM IST', () => {
+    expect(activeCheckInWindow(new Date('2026-12-22T00:30:00.000Z'), 'any')?.label).toBe('special'); // 6:00
+    expect(activeCheckInWindow(new Date('2026-12-22T05:30:00.000Z'), 'any')?.label).toBe('special'); // 11:00
+    expect(activeCheckInWindow(new Date('2026-12-22T09:30:59.000Z'), 'any')?.label).toBe('special'); // 15:00
+    expect(activeCheckInWindow(new Date('2026-12-22T09:31:00.000Z'), 'any')).toBeNull(); // 15:01
+  });
+
+  it('starts the 8h 30m day at the check-in minute', () => {
+    const at1015 = new Date('2026-12-22T04:45:00.000Z'); // 10:15 IST
+    const start = shiftStartForCheckIn(at1015, 'any');
+    expect(start).toBe(10 * 60 + 15);
+    expect(shiftFor(start)).toEqual({ start: 615, end: 615 + 510, checkOutBy: 615 + 525 }); // ends 6:45 PM
+    // Early start and regular days are unchanged.
+    expect(shiftStartForCheckIn(at1015, 7 * 60)).toBe(420);
+    expect(shiftStartForCheckIn(at1015, null)).toBeNull();
+  });
+
+  it('reports the special day in the check-in status', () => {
+    const status = checkInStatus(new Date('2026-12-22T04:45:00.000Z'), 'any');
+    expect(status).toMatchObject({ open: true, window: 'special', earlyStart: null, specialCheckInUntil: '15:00' });
+    expect(checkInStatus(new Date('2026-12-22T04:45:00.000Z'), null).specialCheckInUntil).toBeNull();
+  });
+});
+
+describe('temp staff check-in', () => {
+  it('recognises temp staff by designation or SGPLTEMP number', () => {
+    expect(isTempStaff({ designationName: 'Temp Staff' })).toBe(true);
+    expect(isTempStaff({ designation: 'temp staff' })).toBe(true);
+    expect(isTempStaff({ employeeNo: 'SGPLTEMP2026000004' })).toBe(true);
+    expect(isTempStaff({ employeeNo: 'SGPLEMP2026000001', designationName: 'Field Technician' })).toBe(false);
+    expect(isTempStaff(null)).toBe(false);
+  });
+
+  it('lets temp staff check in at any time from 9:00 to 5:30 PM IST', () => {
+    expect(activeCheckInWindow(new Date('2026-12-22T03:29:00.000Z'), null, true)).toBeNull(); // 8:59
+    expect(activeCheckInWindow(new Date('2026-12-22T03:30:00.000Z'), null, true)?.label).toBe('temp'); // 9:00
+    expect(activeCheckInWindow(new Date('2026-12-22T06:30:00.000Z'), null, true)?.label).toBe('temp'); // 12:00
+    expect(activeCheckInWindow(new Date('2026-12-22T12:00:59.000Z'), null, true)?.label).toBe('temp'); // 17:30
+    expect(activeCheckInWindow(new Date('2026-12-22T12:01:00.000Z'), null, true)).toBeNull(); // 17:31
+    // Regular staff are still limited to the windows.
+    expect(activeCheckInWindow(new Date('2026-12-22T06:30:00.000Z'), null, false)).toBeNull();
+  });
+
+  it('keeps an approved early start and a special day for temp staff', () => {
+    expect(activeCheckInWindow(new Date('2026-12-22T01:30:00.000Z'), 7 * 60, true)?.label).toBe('early'); // 7:00
+    expect(activeCheckInWindow(new Date('2026-12-22T11:00:00.000Z'), 'any', true)?.label).toBe('special'); // 16:30
+    expect(checkInStatus(new Date('2026-12-22T11:00:00.000Z'), 'any', true).specialCheckInUntil).toBe('17:30');
+    expect(checkInStatus(new Date('2026-12-22T06:30:00.000Z'), null, true)).toMatchObject({ open: true, window: 'temp', tempStaff: true });
   });
 });

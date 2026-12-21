@@ -14,7 +14,7 @@ describe('AttendanceService check-in status', () => {
       status: AttendanceStatus.PRESENT,
     };
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) },
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) },
       attendance: {
         findUnique: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue(record),
@@ -79,9 +79,81 @@ describe('AttendanceService check-in status', () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date(instant));
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, attendance: { findUnique: jest.fn(), create: jest.fn() } };
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) }, attendance: { findUnique: jest.fn(), create: jest.fn() } };
     try {
       await expect(serviceWith(prisma).checkIn({}, actor)).rejects.toThrow('Check-in is closed');
+      expect(prisma.attendance.create).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('on an approved special check-in day accepts 11:20 and starts the day then', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-18T05:50:00.000Z')); // 11:20 IST
+    const prisma = {
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue({ startTime: null }) }, employee: { findUnique: jest.fn().mockResolvedValue(null) },
+      attendance: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'a-1' }),
+      },
+    };
+    try {
+      await serviceWith(prisma).checkIn({ latitude: 12.97, longitude: 77.59 }, actor);
+      expect(prisma.earlyStartRequest.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+        where: expect.objectContaining({
+          date: { lte: new Date('2026-11-18T00:00:00.000Z') },
+          endDate: { gte: new Date('2026-11-18T00:00:00.000Z') },
+        }),
+      }));
+      expect(prisma.attendance.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ shiftStartMinutes: 11 * 60 + 20 }),
+      }));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['temp staff at 4:30 PM are accepted', { employeeNo: 'SGPLTEMP2026000004', designation: 'Temp Staff', designationRecord: { name: 'Temp Staff' } }, true],
+    ['regular staff at 4:30 PM are refused', { employeeNo: 'SGPLEMP2026000001', designation: 'Field Technician', designationRecord: { name: 'Field Technician' } }, false],
+  ])('%s', async (_label, employee, accepted) => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-18T11:00:00.000Z')); // 16:30 IST
+    const prisma = {
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) },
+      employee: { findUnique: jest.fn().mockResolvedValue(employee) },
+      attendance: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'a-1' }),
+      },
+    };
+    try {
+      const attempt = serviceWith(prisma).checkIn({ latitude: 12.97, longitude: 77.59 }, actor);
+      if (accepted) {
+        await attempt;
+        expect(prisma.attendance.create).toHaveBeenCalledWith(expect.objectContaining({
+          data: expect.objectContaining({ shiftStartMinutes: null }),
+        }));
+      } else {
+        await expect(attempt).rejects.toThrow('Check-in is closed');
+        expect(prisma.attendance.create).not.toHaveBeenCalled();
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('refuses a special-day check-in after 3:00 PM', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-11-18T09:35:00.000Z')); // 15:05 IST
+    const prisma = {
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue({ startTime: null }) }, employee: { findUnique: jest.fn().mockResolvedValue(null) },
+      attendance: { findUnique: jest.fn(), create: jest.fn() },
+    };
+    try {
+      await expect(serviceWith(prisma).checkIn({ latitude: 12.97, longitude: 77.59 }, actor))
+        .rejects.toThrow('you can check in until 3:00 PM');
       expect(prisma.attendance.create).not.toHaveBeenCalled();
     } finally {
       jest.useRealTimers();
@@ -92,7 +164,7 @@ describe('AttendanceService check-in status', () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-11-18T08:45:30.000Z'));
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) },
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) },
       attendance: {
         findUnique: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({ id: 'a-1' }),
@@ -114,7 +186,7 @@ describe('AttendanceService check-in status', () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-11-18T03:40:00.000Z')); // 09:10 IST, window open
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, attendance: { findUnique: jest.fn(), create: jest.fn() } };
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) }, attendance: { findUnique: jest.fn(), create: jest.fn() } };
     try {
       await expect(serviceWith(prisma).checkIn(dto as never, actor)).rejects.toThrow('location is required to check in');
       expect(prisma.attendance.create).not.toHaveBeenCalled();
@@ -125,7 +197,7 @@ describe('AttendanceService check-in status', () => {
 
   it('requires a location to check out', async () => {
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, attendance: { findUnique: jest.fn() } };
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) }, attendance: { findUnique: jest.fn() } };
     await expect(serviceWith(prisma).checkOut({}, actor)).rejects.toThrow('location is required');
     expect(prisma.attendance.findUnique).not.toHaveBeenCalled();
   });
@@ -133,7 +205,7 @@ describe('AttendanceService check-in status', () => {
   it('counts only regular time up to 17:30 and stores the check-out location', async () => {
     const checkInTime = new Date('2026-11-18T03:35:00.000Z'); // 09:05 IST
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) },
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) },
       overtime: { findFirst: jest.fn().mockResolvedValue(null) },
       attendance: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -164,7 +236,7 @@ describe('AttendanceService check-in status', () => {
   it('uses the newest last known location for an automatic check-out', async () => {
     const checkInTime = new Date('2026-11-18T03:35:00.000Z'); // 09:05 IST
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) },
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) },
       overtime: { findFirst: jest.fn().mockResolvedValue(null) },
       attendance: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -208,7 +280,7 @@ describe('AttendanceService check-in status', () => {
 
   it('stores the app location report on the open attendance', async () => {
     const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, attendance: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) } };
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) }, attendance: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) } };
     await expect(serviceWith(prisma).reportLocation({ latitude: 12.5, longitude: 75.1 }, actor))
       .resolves.toEqual({ recorded: true });
     expect(prisma.attendance.updateMany).toHaveBeenCalledWith(expect.objectContaining({
@@ -225,7 +297,7 @@ describe('AttendanceService check-in status', () => {
         overtimes: [{ durationMinutes: 120, workedMinutes: null, status: overtimeStatus, endTime: '19:30:00', approvedAt: null }],
       };
       const prisma = {
-      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) },
+      earlyStartRequest: { findFirst: jest.fn().mockResolvedValue(null) }, employee: { findUnique: jest.fn().mockResolvedValue(null) },
         overtime: {
           findFirst: jest.fn(async () => (overtimeStatus === 'REJECTED' ? null : { id: 'ot-1', durationMinutes: 120 })),
           update: jest.fn(async () => ({})),

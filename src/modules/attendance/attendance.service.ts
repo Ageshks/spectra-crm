@@ -28,6 +28,7 @@ import {
 } from './dto/attendance.dto';
 import {
   activeCheckInWindow,
+  ApprovedStart,
   atLocalMinutes,
   checkInStatus,
   checkInWindowsFor,
@@ -35,10 +36,13 @@ import {
   clockAt,
   countedOvertimeMinutes,
   creditForAttendance,
+  formatClock,
+  isTempStaff,
   overtimeWorkedUntil,
   REQUIRED_DAILY_MINUTES,
   regularMinutesBetween,
   shiftFor,
+  shiftStartForCheckIn,
   windowLabel,
   workdayEndOn,
 } from './attendance-policy';
@@ -146,6 +150,16 @@ export class AttendanceService {
     return manager.id;
   }
 
+  /** Temp staff check in at any time from 9:00 to 17:30 (attendance-policy isTempStaff). */
+  async isTempStaff(staff: { employeeId: string } | { managerId: string }): Promise<boolean> {
+    if (!('employeeId' in staff)) return false;
+    const employee = await this.prisma.employee.findUnique({
+      where: { id: staff.employeeId },
+      select: { employeeNo: true, designation: true, designationRecord: { select: { name: true } } },
+    });
+    return isTempStaff(employee && { ...employee, designationName: employee.designationRecord?.name });
+  }
+
   private async resolveStaff(actor: AuthUser): Promise<{ employeeId: string } | { managerId: string }> {
     if (actor.role === Role.EMPLOYEE) {
       return { employeeId: await this.resolveEmployeeId(actor) };
@@ -156,16 +170,22 @@ export class AttendanceService {
     throw new ForbiddenException('Staff profile not found');
   }
 
-  /** Start (minutes after midnight) of an approved early start on `date`, or null. */
+  /**
+   * The approved special start covering `date`: minutes after midnight for an
+   * early start, 'any' for a special check-in day (check in at any time),
+   * null when there is none.
+   */
   async approvedEarlyStart(
     staff: { employeeId: string } | { managerId: string },
     date: Date,
-  ): Promise<number | null> {
+  ): Promise<ApprovedStart> {
     const request = await this.prisma.earlyStartRequest.findFirst({
-      where: { ...staff, date, status: EarlyStartStatus.APPROVED },
+      where: { ...staff, status: EarlyStartStatus.APPROVED, date: { lte: date }, endDate: { gte: date } },
+      orderBy: { createdAt: 'desc' },
       select: { startTime: true },
     });
-    return request ? timeToMinutes(request.startTime) : null;
+    if (!request) return null;
+    return request.startTime ? timeToMinutes(request.startTime) : 'any';
   }
 
   async checkIn(dto: CheckInDto, actor: AuthUser): Promise<unknown> {
@@ -175,8 +195,15 @@ export class AttendanceService {
       throw new BadRequestException('Today is marked as a non-working day in the working calendar');
     }
     const earlyStart = await this.approvedEarlyStart(staff, new Date(todayDateString(now)));
-    if (!activeCheckInWindow(now, earlyStart)) {
-      const windows = checkInWindowsFor(earlyStart).map(windowLabel).join(', ');
+    const tempStaff = await this.isTempStaff(staff);
+    if (!activeCheckInWindow(now, earlyStart, tempStaff)) {
+      if (earlyStart === 'any') {
+        const until = checkInWindowsFor(earlyStart, tempStaff)[0].end;
+        throw new BadRequestException(
+          `Check-in is closed. On your special check-in days you can check in until ${formatClock(until)}.`,
+        );
+      }
+      const windows = checkInWindowsFor(earlyStart, tempStaff).map(windowLabel).join(', ');
       throw new BadRequestException(`Check-in is closed. You can check in between ${windows}.`);
     }
     // Check-in location is always captured so admins can see where staff
@@ -198,8 +225,9 @@ export class AttendanceService {
     }
     const base = {
       checkInTime: now,
-      // The approved early start sets the whole day: hours, check-out, overtime.
-      shiftStartMinutes: earlyStart,
+      // The approved early start (or, on a special day, this check-in) sets
+      // the whole day: hours, check-out, overtime.
+      shiftStartMinutes: shiftStartForCheckIn(now, earlyStart),
       checkInLatitude: dto.latitude,
       checkInLongitude: dto.longitude,
       status: AttendanceStatus.PRESENT,
@@ -432,7 +460,7 @@ export class AttendanceService {
       ? await this.resolveStaff(actor).catch(() => null)
       : null;
     const earlyStart = staff ? await this.approvedEarlyStart(staff, new Date(todayDateString(now))) : null;
-    return checkInStatus(now, earlyStart);
+    return checkInStatus(now, earlyStart, staff ? await this.isTempStaff(staff) : false);
   }
 
   /**
@@ -496,7 +524,7 @@ export class AttendanceService {
     const recordByDay = new Map(records.map((r) => [dayKey(r.date), r]));
 
     const totals = {
-      daysPresent: 0, regularMinutes: 0, approvedOvertimeMinutes: 0,
+      daysPresent: 0, daysAbsent: 0, daysOnLeave: 0, regularMinutes: 0, approvedOvertimeMinutes: 0,
       pendingOvertimeMinutes: 0, overtimeUsedForShortfall: 0,
       remainingShortfallMinutes: 0, netOvertimeMinutes: 0, creditedMinutes: 0,
     };
@@ -513,6 +541,8 @@ export class AttendanceService {
       // not been worked yet are not reported as worked.
       const credit = open ? { ...split, regularMinutes: 0, creditedMinutes: approved } : split;
       if (worked) totals.daysPresent += 1;
+      else if (record?.status === AttendanceStatus.ABSENT) totals.daysAbsent += 1;
+      else if (record?.status === AttendanceStatus.LEAVE) totals.daysOnLeave += 1;
       totals.regularMinutes += credit.regularMinutes;
       totals.approvedOvertimeMinutes += credit.approvedOvertimeMinutes;
       totals.pendingOvertimeMinutes += pending;

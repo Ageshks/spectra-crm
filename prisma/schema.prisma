@@ -1040,9 +1040,14 @@ model EarlyStartRequest {
   companyId    String           @db.Uuid
   employeeId   String?          @db.Uuid
   managerId    String?          @db.Uuid
+  /// First day of the request.
   date         DateTime         @db.Date
-  /// Local start time, HH:mm (06:00–08:30).
-  startTime    String           @db.VarChar(5)
+  /// Last day of the request (the same as date for a single day).
+  endDate      DateTime         @db.Date
+  /// Local start time, HH:mm, any time before 09:00. Null: a special
+  /// check-in over dates, where staff check in at any time until 3:00 PM and
+  /// the day runs from the check-in.
+  startTime    String?          @db.VarChar(5)
   reason       String?          @db.VarChar(500)
   status       EarlyStartStatus @default(PENDING)
   decidedById  String?          @db.Uuid
@@ -1059,6 +1064,8 @@ model EarlyStartRequest {
   @@index([companyId, status, date])
   @@index([employeeId, date])
   @@index([managerId, date])
+  @@index([employeeId, endDate])
+  @@index([managerId, endDate])
 }
 
 model Overtime {

@@ -16,7 +16,7 @@ export class EarlyStartsController {
 
   @Post()
   @Roles(Role.EMPLOYEE, Role.MANAGER)
-  @ApiOperation({ summary: 'Ask to start a working day early, at any time before 09:00' })
+  @ApiOperation({ summary: 'Ask for a special check-in: a range of dates (check in any time) or an early start before 09:00' })
   @ResponseMessage('Early check-in requested')
   create(@CurrentUser() actor: AuthUser, @Body() dto: CreateEarlyStartDto) {
     return this.earlyStarts.create(dto, actor);

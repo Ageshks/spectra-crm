@@ -99,6 +99,56 @@ export class NotificationsService {
     }
   }
 
+  /**
+   * Tells the customer who is coming for their booking: the technician's
+   * name and phone number, so they can call from the app. Sent when work is
+   * assigned (or moved to another technician). Never fails the caller.
+   */
+  async notifyCustomerOfTechnicians(
+    workOrderId: string,
+    employeeIds: string[],
+    changed = false,
+  ): Promise<void> {
+    if (employeeIds.length === 0) return;
+    try {
+      const workOrder = await this.prisma.workOrder.findUnique({
+        where: { id: workOrderId },
+        select: {
+          bookingId: true,
+          booking: { select: { bookingNumber: true } },
+          service: { select: { name: true } },
+          customer: { select: { userId: true } },
+        },
+      });
+      const customerUserId = workOrder?.customer.userId;
+      if (!workOrder || !customerUserId) return;
+      const employees = await this.prisma.employee.findMany({
+        where: { id: { in: employeeIds } },
+        select: { designation: true, user: { select: { firstName: true, lastName: true, phone: true } } },
+      });
+      if (employees.length === 0) return;
+      const people = employees.map(({ user, designation }) => {
+        const name = `${user.firstName} ${user.lastName}`.trim();
+        const role = designation ? ` (${designation})` : '';
+        const phone = user.phone ? `, ${user.phone}` : '';
+        return `${name}${role}${phone}`;
+      });
+      const service = workOrder.service?.name ?? 'your service';
+      const booking = workOrder.booking?.bookingNumber ? ` (booking ${workOrder.booking.bookingNumber})` : '';
+      const who = people.length === 1 ? `Your technician is ${people[0]}` : `Your technicians are ${people.join('; ')}`;
+      await this.notify({
+        userId: customerUserId,
+        title: changed ? 'Technician changed' : 'Technician assigned',
+        message: `${who} for ${service}${booking}. Open the booking to call them.`,
+        type: NotificationType.TECHNICIAN_ASSIGNED,
+        referenceType: 'booking',
+        referenceId: workOrder.bookingId,
+      });
+    } catch (error) {
+      this.logger.warn(`Customer technician notice failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   async list(userId: string, query: ListNotificationsDto): Promise<PaginatedResult<unknown>> {
     const { skip, take, page, limit } = normalizePagination(query);
     const where = {

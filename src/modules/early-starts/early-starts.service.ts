@@ -11,6 +11,7 @@ import {
   EARLY_CHECK_IN_WINDOW_MINUTES,
   formatClock,
   isEarlyStartTime,
+  LATEST_SPECIAL_CHECK_IN_MINUTES,
   shiftFor,
 } from '../attendance/attendance-policy';
 import { AttendanceService } from '../attendance/attendance.service';
@@ -18,8 +19,10 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { WorkingCalendarService } from '../working-calendar/working-calendar.service';
 import { CreateEarlyStartDto, EarlyStartDecisionDto, ListEarlyStartsDto } from './dto/early-starts.dto';
 
-/** How far ahead staff can ask for an early start. */
+/** How far ahead staff can ask for a special check-in. */
 export const EARLY_START_MAX_DAYS_AHEAD = 60;
+/** Longest range of dates one request can cover. */
+export const EARLY_START_MAX_DAYS = 31;
 
 const person = { select: { id: true, firstName: true, lastName: true } };
 const earlyStartInclude = {
@@ -31,8 +34,19 @@ const earlyStartInclude = {
 type EarlyStartRecord = Prisma.EarlyStartRequestGetPayload<{ include: typeof earlyStartInclude }>;
 type Staff = { employeeId: string } | { managerId: string };
 
+const DAY_MS = 86_400_000;
+const dateOnly = (value: string): Date => new Date(`${value.slice(0, 10)}T00:00:00.000Z`);
+const ymd = (date: Date): string => date.toISOString().slice(0, 10);
 const dayLabel = (date: Date): string =>
   date.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+/** "Mon, 22 Dec" or "Mon, 22 Dec – Fri, 26 Dec". */
+const rangeLabel = (from: Date, to: Date): string =>
+  ymd(from) === ymd(to) ? dayLabel(from) : `${dayLabel(from)} – ${dayLabel(to)}`;
+const daysBetween = (from: Date, to: Date): Date[] => {
+  const days: Date[] = [];
+  for (let time = from.getTime(); time <= to.getTime(); time += DAY_MS) days.push(new Date(time));
+  return days;
+};
 
 /** The whole day an early start gives, for messages and screens. */
 export const earlyStartTimes = (startTime: string) => {
@@ -46,24 +60,42 @@ export const earlyStartTimes = (startTime: string) => {
   };
 };
 
+/** A special check-in day: any time until 3:00 PM, the day runs from the check-in. */
+const anyTimeTimes = {
+  checkInFrom: null,
+  checkInUntil: formatClock(LATEST_SPECIAL_CHECK_IN_MINUTES),
+  dayEnds: null,
+  overtimeApplyFrom: null,
+  overtimeApplyUntil: null,
+};
+
 const response = (record: EarlyStartRecord) => {
   const user = record.employee?.user ?? record.manager?.user;
   return {
     ...record,
-    date: record.date.toISOString().slice(0, 10),
+    date: ymd(record.date),
+    endDate: ymd(record.endDate),
+    dayCount: Math.round((record.endDate.getTime() - record.date.getTime()) / DAY_MS) + 1,
+    /** No start time: check in at any time on each day. */
+    anyTime: !record.startTime,
     staffName: user ? `${user.firstName} ${user.lastName}`.trim() : null,
     staffUserId: user?.id ?? null,
     employeeNo: record.employee?.employeeNo ?? null,
-    ...earlyStartTimes(record.startTime),
+    ...(record.startTime ? earlyStartTimes(record.startTime) : anyTimeTimes),
   };
 };
 
 /**
- * Early check-in requests: a staff member who has to travel to a distant
- * site asks to start a day early, at any time before 9:00. An admin approves or rejects
- * it. On an approved day check-in opens at that time for 30 minutes and the
- * 8 h 30 min day, the check-out window and the overtime window all move with
- * it (attendance-policy shiftFor).
+ * Special check-in requests. A staff member who has to travel asks for a
+ * range of dates (From–End); an admin approves or rejects it.
+ *
+ * * Without a start time (the app's request): on each approved working day
+ *   they may check in at any time until 3:00 PM, and their 8 h 30 min day,
+ *   check-out window and overtime window run from that check-in.
+ * * With a start time before 9:00 (single-day early start, older apps):
+ *   check-in opens at that time for 30 minutes and the day moves with it.
+ *
+ * See attendance-policy (shiftFor, shiftStartForCheckIn).
  */
 @Injectable()
 export class EarlyStartsService {
@@ -80,66 +112,92 @@ export class EarlyStartsService {
   private async staffOf(actor: AuthUser): Promise<Staff> {
     if (actor.role === Role.EMPLOYEE) return { employeeId: await this.attendance.resolveEmployeeId(actor) };
     if (actor.role === Role.MANAGER) return { managerId: await this.attendance.resolveManagerId(actor) };
-    throw new ForbiddenException('Only staff and managers can ask for an early check-in');
+    throw new ForbiddenException('Only staff and managers can ask for a special check-in');
   }
 
   async create(dto: CreateEarlyStartDto, actor: AuthUser): Promise<unknown> {
     const staff = await this.staffOf(actor);
     if (!actor.companyId) throw new ForbiddenException('Company context is required');
-    const date = dto.date.slice(0, 10);
-    const day = new Date(`${date}T00:00:00.000Z`);
-    if (Number.isNaN(day.getTime())) throw new BadRequestException('Invalid date');
+    const from = dateOnly(dto.date);
+    const to = dateOnly(dto.endDate ?? dto.date);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) throw new BadRequestException('Invalid date');
     const now = new Date();
     const today = todayDateString(now);
-    const start = timeToMinutes(dto.startTime);
-    if (!isEarlyStartTime(start)) {
+    const startTime = dto.startTime ?? null;
+    const start = startTime ? timeToMinutes(startTime) : null;
+    if (start !== null && !isEarlyStartTime(start)) {
       throw new BadRequestException('Choose a start time before 9:00 AM, the usual check-in');
     }
-    if (date < today) throw new BadRequestException('Choose today or a later date');
-    if (date === today && minutesOfDayInTz(now) >= start) {
-      throw new BadRequestException(`It is already past ${formatClock(start)} today. Choose a later date or time.`);
+    if (ymd(from) < today) throw new BadRequestException('Choose today or a later From date');
+    if (to < from) throw new BadRequestException('The End date must be on or after the From date');
+    if (daysBetween(from, to).length > EARLY_START_MAX_DAYS) {
+      throw new BadRequestException(`One request can cover up to ${EARLY_START_MAX_DAYS} days`);
     }
-    if (date > todayDateString(addDays(now, EARLY_START_MAX_DAYS_AHEAD))) {
+    if (ymd(to) > todayDateString(addDays(now, EARLY_START_MAX_DAYS_AHEAD))) {
       throw new BadRequestException(`You can ask up to ${EARLY_START_MAX_DAYS_AHEAD} days ahead`);
     }
-    if (!(await this.workingCalendar.isWorkingDate(date, actor.companyId))) {
-      throw new BadRequestException('That date is a non-working day in the working calendar');
-    }
-    if ('employeeId' in staff) {
-      const onLeave = await this.prisma.leave.findFirst({
-        where: { employeeId: staff.employeeId, status: LeaveStatus.APPROVED, startDate: { lte: day }, endDate: { gte: day } },
+    if (ymd(from) === today) {
+      const latest = start ?? LATEST_SPECIAL_CHECK_IN_MINUTES;
+      if (minutesOfDayInTz(now) >= latest) {
+        throw new BadRequestException(`It is already past ${formatClock(latest)} today. Start from tomorrow.`);
+      }
+      const checkedIn = await this.prisma.attendance.findFirst({
+        where: { ...staff, date: from, checkInTime: { not: null } },
         select: { id: true },
       });
-      if (onLeave) throw new BadRequestException('You are on approved leave that day');
+      if (checkedIn) throw new BadRequestException('You have already checked in today. Start from tomorrow.');
     }
-    const checkedIn = await this.prisma.attendance.findFirst({
-      where: { ...staff, date: day, checkInTime: { not: null } },
-      select: { id: true },
+    // At least one day must be a working day that is not approved leave.
+    const leaves = 'employeeId' in staff
+      ? await this.prisma.leave.findMany({
+          where: { employeeId: staff.employeeId, status: LeaveStatus.APPROVED, startDate: { lte: to }, endDate: { gte: from } },
+          select: { startDate: true, endDate: true },
+        })
+      : [];
+    let usable = 0;
+    for (const day of daysBetween(from, to)) {
+      if (leaves.some((leave) => leave.startDate <= day && leave.endDate >= day)) continue;
+      if (await this.workingCalendar.isWorkingDate(ymd(day), actor.companyId)) usable += 1;
+    }
+    if (usable === 0) {
+      throw new BadRequestException(
+        ymd(from) === ymd(to)
+          ? 'That date is a non-working day or approved leave'
+          : 'Every one of those days is a non-working day or approved leave',
+      );
+    }
+    const overlapping = await this.prisma.earlyStartRequest.findFirst({
+      where: {
+        ...staff,
+        status: { in: [EarlyStartStatus.PENDING, EarlyStartStatus.APPROVED] },
+        date: { lte: to },
+        endDate: { gte: from },
+      },
+      select: { status: true, date: true, endDate: true },
     });
-    if (checkedIn) throw new BadRequestException('You have already checked in that day');
-    const open = await this.prisma.earlyStartRequest.findFirst({
-      where: { ...staff, date: day, status: { in: [EarlyStartStatus.PENDING, EarlyStartStatus.APPROVED] } },
-      select: { status: true, startTime: true },
-    });
-    if (open) {
+    if (overlapping) {
       throw new ConflictException(
-        `You already have ${open.status === EarlyStartStatus.APPROVED ? 'an approved' : 'a pending'} early check-in at ${formatClock(timeToMinutes(open.startTime))} that day. Cancel it first to change the time.`,
+        `You already have ${overlapping.status === EarlyStartStatus.APPROVED ? 'an approved' : 'a pending'} special check-in for ${rangeLabel(overlapping.date, overlapping.endDate)}. Cancel it first, or choose other dates.`,
       );
     }
 
     const created = await this.prisma.earlyStartRequest.create({
-      data: { ...staff, companyId: actor.companyId, date: day, startTime: dto.startTime, reason: dto.reason?.trim() || null },
+      data: { ...staff, companyId: actor.companyId, date: from, endDate: to, startTime, reason: dto.reason?.trim() || null },
       include: earlyStartInclude,
     });
     await this.audit.log({
       action: 'REQUEST_EARLY_START', module: 'early-starts', entity: 'EarlyStartRequest',
       entityId: created.id, userId: actor.id,
-      newValues: { date, startTime: dto.startTime } as Prisma.InputJsonValue,
+      newValues: { date: ymd(from), endDate: ymd(to), startTime } as Prisma.InputJsonValue,
     });
     const result = response(created);
+    const when = rangeLabel(from, to);
+    const what = result.anyTime
+      ? `a special check-in on ${when} (check in any time, the day runs 8h 30m from check-in)`
+      : `to start at ${result.checkInFrom} on ${when}. Their day would end at ${result.dayEnds}`;
     await this.notifications.notifyCompanyRoles(actor.companyId, [Role.ADMIN], {
-      title: 'Early check-in request',
-      message: `${result.staffName ?? 'A staff member'} asks to start at ${result.checkInFrom} on ${dayLabel(day)}${created.reason ? `: ${created.reason}` : ''}. Their day would end at ${result.dayEnds}.`,
+      title: 'Special check-in request',
+      message: `${result.staffName ?? 'A staff member'} asks for ${what}${created.reason ? `. Reason: ${created.reason}` : ''}.`,
       type: NotificationType.EARLY_START_REQUESTED,
       referenceType: 'earlyStart',
       referenceId: created.id,
@@ -156,7 +214,7 @@ export class EarlyStartsService {
       and.push({ companyId: actor.companyId ?? '__none__' });
     }
     if (query.status) and.push({ status: query.status });
-    if (query.dateFrom) and.push({ date: { gte: new Date(`${query.dateFrom.slice(0, 10)}T00:00:00.000Z`) } });
+    if (query.dateFrom) and.push({ endDate: { gte: dateOnly(query.dateFrom) } });
     const where: Prisma.EarlyStartRequestWhereInput = { AND: and };
     const [items, total] = await this.prisma.$transaction([
       this.prisma.earlyStartRequest.findMany({
@@ -168,20 +226,26 @@ export class EarlyStartsService {
     return paginated(items.map(response), page, limit, total);
   }
 
-  /** Admins decide until the early check-in window of that day closes. */
+  /** The moment after which the request can no longer be used, so not approved. */
+  private usableUntil(record: { endDate: Date; startTime: string | null }): Date {
+    const lastMinute = record.startTime
+      ? timeToMinutes(record.startTime) + EARLY_CHECK_IN_WINDOW_MINUTES
+      : LATEST_SPECIAL_CHECK_IN_MINUTES;
+    return atLocalMinutes(new Date(record.endDate.getTime() + 12 * 3_600_000), lastMinute + 1);
+  }
+
+  /** Admins decide until the last check-in the request allows has passed. */
   async decide(id: string, dto: EarlyStartDecisionDto, actor: AuthUser): Promise<unknown> {
     const record = await this.prisma.earlyStartRequest.findUnique({ where: { id }, include: earlyStartInclude });
-    if (!record) throw new NotFoundException('Early check-in request not found');
+    if (!record) throw new NotFoundException('Special check-in request not found');
     if (actor.role !== Role.SUPER_ADMIN && record.companyId !== actor.companyId) {
       throw new ForbiddenException('Request is outside your company');
     }
     if (record.status !== EarlyStartStatus.PENDING) {
       throw new BadRequestException(`This request is already ${record.status.toLowerCase()}`);
     }
-    const start = timeToMinutes(record.startTime);
-    const windowClosed = atLocalMinutes(new Date(record.date.getTime() + 12 * 3_600_000), start + EARLY_CHECK_IN_WINDOW_MINUTES + 1);
-    if (dto.decision === EarlyStartStatus.APPROVED && new Date() >= windowClosed) {
-      throw new BadRequestException('This early check-in time has already passed, so it can no longer be approved');
+    if (dto.decision === EarlyStartStatus.APPROVED && new Date() >= this.usableUntil(record)) {
+      throw new BadRequestException('The dates of this request have already passed, so it can no longer be approved');
     }
     const decided = await this.prisma.earlyStartRequest.updateMany({
       where: { id, status: EarlyStartStatus.PENDING },
@@ -194,14 +258,21 @@ export class EarlyStartsService {
       module: 'early-starts', entity: 'EarlyStartRequest', entityId: id, userId: actor.id,
     });
     if (updated.staffUserId) {
-      const when = dayLabel(record.date);
+      const when = rangeLabel(record.date, record.endDate);
       const note = updated.decisionNote ? ` Note: ${updated.decisionNote}` : '';
+      const approved = dto.decision === EarlyStartStatus.APPROVED;
+      let message: string;
+      if (!approved) {
+        message = `Your special check-in for ${when} was rejected. Your day starts at 9:00 AM as usual.${note}`;
+      } else if (updated.anyTime) {
+        message = `On ${when} you can check in at any time until ${updated.checkInUntil}. Your 8h 30m day runs from your check-in; apply for overtime when it is done if you need it.${note}`;
+      } else {
+        message = `On ${when} check in between ${updated.checkInFrom} and ${updated.checkInUntil}. Your 8h 30m day ends at ${updated.dayEnds}; apply for overtime between ${updated.overtimeApplyFrom} and ${updated.overtimeApplyUntil} if you need it.${note}`;
+      }
       await this.notifications.notify({
         userId: updated.staffUserId,
-        title: dto.decision === EarlyStartStatus.APPROVED ? 'Early check-in approved' : 'Early check-in rejected',
-        message: dto.decision === EarlyStartStatus.APPROVED
-          ? `On ${when} check in between ${updated.checkInFrom} and ${updated.checkInUntil}. Your 8h 30m day ends at ${updated.dayEnds}; apply for overtime between ${updated.overtimeApplyFrom} and ${updated.overtimeApplyUntil} if you need it.${note}`
-          : `Your request to start at ${updated.checkInFrom} on ${when} was rejected. Your day starts at 9:00 AM as usual.${note}`,
+        title: approved ? 'Special check-in approved' : 'Special check-in rejected',
+        message,
         type: NotificationType.EARLY_START_DECISION,
         referenceType: 'earlyStart',
         referenceId: id,
@@ -210,20 +281,27 @@ export class EarlyStartsService {
     return updated;
   }
 
-  /** Staff withdraw their own request, until they have checked in that day. */
+  /**
+   * Staff withdraw their own request while it can still be used. Days already
+   * worked keep their times.
+   */
   async cancel(id: string, actor: AuthUser): Promise<unknown> {
     const staff = await this.staffOf(actor);
     const record = await this.prisma.earlyStartRequest.findUnique({ where: { id } });
     const owned = record && ('employeeId' in staff ? record.employeeId === staff.employeeId : record.managerId === staff.managerId);
-    if (!record || !owned) throw new NotFoundException('Early check-in request not found');
+    if (!record || !owned) throw new NotFoundException('Special check-in request not found');
     if (record.status !== EarlyStartStatus.PENDING && record.status !== EarlyStartStatus.APPROVED) {
       throw new BadRequestException(`This request is already ${record.status.toLowerCase()}`);
     }
-    const checkedIn = await this.prisma.attendance.findFirst({
-      where: { ...staff, date: record.date, checkInTime: { not: null } },
-      select: { id: true },
-    });
-    if (checkedIn) throw new BadRequestException('You have already checked in that day, so it can no longer be cancelled');
+    const today = todayDateString();
+    if (ymd(record.endDate) < today) throw new BadRequestException('The dates of this request are already over');
+    if (ymd(record.endDate) === today) {
+      const checkedIn = await this.prisma.attendance.findFirst({
+        where: { ...staff, date: record.endDate, checkInTime: { not: null } },
+        select: { id: true },
+      });
+      if (checkedIn) throw new BadRequestException('You have already checked in on the last day, so it can no longer be cancelled');
+    }
     await this.prisma.earlyStartRequest.updateMany({
       where: { id, status: record.status },
       data: { status: EarlyStartStatus.CANCELLED },
@@ -239,9 +317,9 @@ export class EarlyStartsService {
   async remindAtEarlyStart(now: Date = new Date()): Promise<void> {
     try {
       const startTime = minutesToTime(minutesOfDayInTz(now));
-      const day = new Date(`${todayDateString(now)}T00:00:00.000Z`);
+      const day = dateOnly(todayDateString(now));
       const due = await this.prisma.earlyStartRequest.findMany({
-        where: { date: day, startTime, status: EarlyStartStatus.APPROVED },
+        where: { date: { lte: day }, endDate: { gte: day }, startTime, status: EarlyStartStatus.APPROVED },
         include: earlyStartInclude,
       });
       for (const record of due) {

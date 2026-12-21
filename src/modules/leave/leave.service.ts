@@ -7,7 +7,6 @@ import {
 import { AttendanceStatus, LeaveStatus, NotificationType, Prisma, Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.module';
 import { AuthUser } from '../../common/types/auth.types';
-import { startOfDayInTz } from '../../common/utils/date.util';
 import {
   normalizePagination,
   paginated,
@@ -164,18 +163,23 @@ export class LeaveService {
         include: leaveInclude,
       });
       if (dto.decision === LeaveStatus.APPROVED) {
-        const day = new Date(record.startDate);
-        for (; day <= record.endDate; day.setDate(day.getDate() + 1)) {
-          const dateOnly = startOfDayInTz(day);
-          await tx.attendance.upsert({
-            where: { employeeId_date: { employeeId: record.employeeId, date: dateOnly } },
-            create: {
-              employeeId: record.employeeId,
-              date: dateOnly,
-              status: AttendanceStatus.LEAVE,
-            },
-            update: { status: AttendanceStatus.LEAVE },
+        // Leave dates are calendar days (stored at UTC midnight), the same key
+        // check-in uses. A day the staff member already checked in on keeps
+        // its attendance.
+        for (let time = record.startDate.getTime(); time <= record.endDate.getTime(); time += 86_400_000) {
+          const date = new Date(time);
+          const existing = await tx.attendance.findUnique({
+            where: { employeeId_date: { employeeId: record.employeeId, date } },
+            select: { id: true, checkInTime: true },
           });
+          if (existing?.checkInTime) continue;
+          if (existing) {
+            await tx.attendance.update({ where: { id: existing.id }, data: { status: AttendanceStatus.LEAVE } });
+          } else {
+            await tx.attendance.create({
+              data: { employeeId: record.employeeId, date, status: AttendanceStatus.LEAVE },
+            });
+          }
         }
       }
       return saved;

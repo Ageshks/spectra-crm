@@ -185,6 +185,10 @@ export class WorkAssignmentsService {
         referenceId: workOrder.id,
       })),
     );
+    await this.notifications.notifyCustomerOfTechnicians(
+      workOrder.id,
+      toCreate.map((employee) => employee.id),
+    );
 
     return created.map((assignment) => ({
       ...assignment,

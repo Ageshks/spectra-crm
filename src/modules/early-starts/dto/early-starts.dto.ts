@@ -3,13 +3,23 @@ import { IsDateString, IsIn, IsOptional, IsString, Matches, MaxLength } from 'cl
 import { PaginationDto } from '../../../common/dto/pagination.dto';
 
 export class CreateEarlyStartDto {
-  /** The working day, YYYY-MM-DD. */
+  /** First day, YYYY-MM-DD. */
   @IsDateString()
   date!: string;
 
-  /** Local start time, HH:mm, any time before 09:00 (checked by the service). */
+  /** Last day, YYYY-MM-DD (default: the same as date). */
+  @IsOptional()
+  @IsDateString()
+  endDate?: string;
+
+  /**
+   * Local start time, HH:mm, any time before 09:00 (checked by the service).
+   * Leave it out for a special check-in: check in at any time until 3:00 PM
+   * on each day, and the day runs from the check-in.
+   */
+  @IsOptional()
   @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'startTime must be HH:mm' })
-  startTime!: string;
+  startTime?: string;
 
   @IsOptional()
   @IsString()
@@ -37,7 +47,7 @@ export class ListEarlyStartsDto extends PaginationDto {
   @IsIn(['true', 'false'])
   mine?: 'true' | 'false';
 
-  /** Only requests on or after this date (YYYY-MM-DD). */
+  /** Only requests still running on or after this date (YYYY-MM-DD). */
   @IsOptional()
   @IsDateString()
   dateFrom?: string;
