@@ -130,9 +130,10 @@ export class EnquiriesService {
         : await this.prisma.service.findFirst({
           where: { companyId, name: { equals: requestedService.trim(), mode: 'insensitive' }, isActive: true },
         });
-      if (!service) throw new BadRequestException('Service does not exist');
-      if (service.companyId !== companyId) throw new BadRequestException('Service is outside this company');
-      serviceId = service.id;
+      if (!service && looksLikeUuid) throw new BadRequestException('Service does not exist');
+      if (service && service.companyId !== companyId) throw new BadRequestException('Service is outside this company');
+      // A typed service name with no matching service (website form) stays in the message as text.
+      serviceId = service?.id;
     }
     if (dto.serviceLocationId) {
       const address = await this.prisma.customerAddress.findUnique({
@@ -148,7 +149,7 @@ export class EnquiriesService {
       customerId ??= address.customerId;
     }
 
-    const email = dto.email.trim().toLowerCase();
+    const email = dto.email?.trim().toLowerCase() || undefined;
     let existingCustomer = customerId
       ? await this.prisma.customer.findFirst({
           where: { id: customerId, companyId },

@@ -76,6 +76,43 @@ describe('EnquiriesService.create', () => {
     }));
   });
 
+  it('accepts a website enquiry with no email and an unmatched service name', async () => {
+    const { service, prisma } = setup();
+    prisma.service.findFirst.mockResolvedValue(null as never);
+    const message = 'Industry: Textile\nRequested service: Odour control\nService location: Kottayam';
+
+    await service.create({
+      name: 'Ramesh Hegde',
+      phone: '+91 98765 43210',
+      companyName: 'Apex Textiles',
+      requestedService: 'Odour control',
+      message,
+    }, publicActor);
+
+    expect(prisma.enquiry.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        name: 'Ramesh Hegde',
+        email: undefined,
+        serviceId: undefined,
+        companyName: 'Apex Textiles',
+        message,
+      }),
+    });
+    const where = (prisma.customer.findFirst.mock.calls[0][0] as { where: { OR: unknown[] } }).where;
+    expect(where.OR).toHaveLength(2);
+  });
+
+  it('still rejects an unknown service id', async () => {
+    const { service, prisma } = setup();
+    (prisma.service as Record<string, unknown>).findUnique = jest.fn().mockResolvedValue(null as never);
+
+    await expect(service.create({
+      ...payload,
+      requestedService: '5f0c3b5e-1d2a-4c3b-9a8b-7c6d5e4f3a2b',
+    }, publicActor)).rejects.toThrow('Service does not exist');
+    expect(prisma.enquiry.create).not.toHaveBeenCalled();
+  });
+
   it('returns the saved enquiry if notification processing fails', async () => {
     const { service, prisma, savedEnquiry } = setup(new Error('notification storage unavailable'));
 

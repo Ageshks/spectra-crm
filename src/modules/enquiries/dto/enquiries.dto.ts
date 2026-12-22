@@ -27,11 +27,13 @@ export class CreateEnquiryDto {
   @Matches(/^\+?[0-9][0-9\s\-]{6,14}[0-9]$/, { message: 'phone must be a valid phone number' })
   phone!: string;
 
+  // Optional: the public website form asks only for a phone number.
+  @Transform(({ value }) => (typeof value === 'string' && value.trim() === '' ? undefined : value))
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
   @MaxLength(255)
   @Matches(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, { message: 'email must be a valid email address' })
-  email!: string;
+  email?: string;
 
   @IsOptional()
   @IsString()
