@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsDateString,
   IsIn,
   IsLatitude,
@@ -24,7 +25,16 @@ export class CheckInDto {
   longitude?: number;
 }
 
-export class CheckOutDto extends CheckInDto {}
+export class CheckOutDto extends CheckInDto {
+  /**
+   * The phone's location is turned off. With no coordinates, the check-out is
+   * accepted and the day is marked absent; without this flag a check-out with
+   * no location is refused.
+   */
+  @IsOptional()
+  @IsBoolean()
+  locationOff?: boolean;
+}
 
 export class RegularizeAttendanceDto {
   @IsOptional()
@@ -81,4 +91,25 @@ export class MonthlyReportDto {
   @IsOptional()
   @IsUUID()
   managerId?: string;
+}
+
+/** The phone's answer to an end-of-day live location request (no login needed). */
+export class LiveLocationDto {
+  @IsUUID()
+  attendanceId!: string;
+
+  @Type(() => Number)
+  @IsLatitude()
+  latitude!: number;
+
+  @Type(() => Number)
+  @IsLongitude()
+  longitude!: number;
+
+  @Matches(/^\d{10,16}$/)
+  expires!: string;
+
+  @IsString()
+  @Matches(/^[A-Za-z0-9_-]{20,100}$/)
+  signature!: string;
 }

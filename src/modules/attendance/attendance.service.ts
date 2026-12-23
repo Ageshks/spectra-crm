@@ -3,7 +3,9 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Attendance, AttendanceStatus, EarlyStartStatus, NotificationType, OvertimeStatus, Prisma, Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.module';
 import { SETTING_KEYS } from '../../common/constants';
@@ -24,8 +26,10 @@ import {
   CheckOutDto,
   ListAttendanceDto,
   MonthlyReportDto,
+  LiveLocationDto,
   RegularizeAttendanceDto,
 } from './dto/attendance.dto';
+import { LIVE_TICKET_TTL_MS, signLiveTicket, verifyLiveTicket } from './attendance-live-ticket';
 import {
   activeCheckInWindow,
   ApprovedStart,
@@ -70,7 +74,7 @@ export const attendanceInclude = {
 } satisfies Prisma.AttendanceInclude;
 
 type AttendanceRecord = Prisma.AttendanceGetPayload<{ include: typeof attendanceInclude }>;
-type AttendanceResponse = Omit<AttendanceRecord, 'overtimes'> & {
+type AttendanceResponse = Omit<AttendanceRecord, 'overtimes' | 'lastLatitude' | 'lastLongitude' | 'lastLocationAt'> & {
   employeeName: string | null;
   employeeNo: string | null;
   approvedOvertimeMinutes: number;
@@ -99,7 +103,11 @@ const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse
   if (!record) return null;
   const user = record.employee?.user ?? record.manager?.user;
   const employeeName = user ? `${user.firstName} ${user.lastName}`.trim() : null;
-  const { overtimes = [], ...attendance } = record;
+  // The last reported location is internal (it only feeds the live check-out
+  // location) and an old last-known check-out location is never shown.
+  const { overtimes = [], lastLatitude: _lat, lastLongitude: _lng, lastLocationAt: _at, ...attendance } = record;
+  void _lat; void _lng; void _at;
+  const hideCheckOutLocation = attendance.checkOutLocationSource === 'LAST_KNOWN';
   const credit = creditForAttendance(attendance, overtimeMinutes(overtimes, OvertimeStatus.APPROVED));
   const plan = attendance.checkInTime && !attendance.checkOutTime
     ? checkOutPlan(attendance.checkInTime, overtimes, attendance.shiftStartMinutes)
@@ -107,6 +115,9 @@ const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse
   const shift = shiftFor(attendance.shiftStartMinutes);
   return {
     ...attendance,
+    ...(hideCheckOutLocation
+      ? { checkOutLatitude: null, checkOutLongitude: null, checkOutLocationAt: null }
+      : {}),
     employeeName,
     employeeNo: record.employee?.employeeNo ?? null,
     approvedOvertimeMinutes: credit.approvedOvertimeMinutes,
@@ -120,6 +131,17 @@ const attendanceResponse = (record: AttendanceRecord | null): AttendanceResponse
   };
 };
 
+/** checkOutLocationSource when staff checked out with location off (marked absent). */
+export const CHECK_OUT_LOCATION_OFF = 'LOCATION_OFF';
+/** Automatic check-out with the phone's live location. */
+export const CHECK_OUT_LIVE = 'LIVE';
+/** Automatic check-out without a live location (marked half day). */
+export const CHECK_OUT_NOT_CAPTURED = 'NOT_CAPTURED';
+/** A location reported this long before an automatic check-out still counts as live. */
+export const LIVE_LOCATION_WINDOW_MINUTES = 5;
+/** Working time kept on a half day caused by a missing live location: half the day. */
+const HALF_DAY_MINUTES = Math.floor(REQUIRED_DAILY_MINUTES / 2);
+
 @Injectable()
 export class AttendanceService {
   constructor(
@@ -128,7 +150,43 @@ export class AttendanceService {
     private readonly settings: SettingsService,
     private readonly workingCalendar: WorkingCalendarService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
+
+  private liveTicketSecret(): string {
+    const secret = this.config?.get<string>('jwt.accessSecret') ?? this.config?.get<string>('JWT_ACCESS_SECRET');
+    if (!secret) throw new Error('JWT access secret is not configured');
+    return `live-location|${secret}`;
+  }
+
+  /** The data of a silent push asking the phone for its live location now. */
+  liveLocationTicket(attendanceId: string, now = new Date()): Record<string, string> {
+    const expiresAt = now.getTime() + LIVE_TICKET_TTL_MS;
+    return {
+      type: 'LIVE_LOCATION_REQUEST',
+      attendanceId,
+      expires: String(expiresAt),
+      signature: signLiveTicket(this.liveTicketSecret(), attendanceId, expiresAt),
+    };
+  }
+
+  /**
+   * The phone answering a live location request, possibly from the
+   * background: checked by its signed ticket instead of a login session.
+   */
+  async reportLiveLocation(dto: LiveLocationDto): Promise<{ recorded: boolean }> {
+    if (!verifyLiveTicket(this.liveTicketSecret(), dto.attendanceId, Number(dto.expires), dto.signature)) {
+      throw new ForbiddenException('This location request has expired');
+    }
+    if (!isValidCoordinate(dto.latitude, dto.longitude)) {
+      throw new BadRequestException('Valid latitude and longitude are required');
+    }
+    const updated = await this.prisma.attendance.updateMany({
+      where: { id: dto.attendanceId, checkInTime: { not: null }, checkOutTime: null },
+      data: { lastLatitude: dto.latitude, lastLongitude: dto.longitude, lastLocationAt: new Date() },
+    });
+    return { recorded: updated.count > 0 };
+  }
 
   async resolveEmployeeId(actor: AuthUser): Promise<string> {
     if (actor.employeeId) return actor.employeeId;
@@ -249,8 +307,9 @@ export class AttendanceService {
   async checkOut(dto: CheckOutDto, actor: AuthUser): Promise<unknown> {
     const staff = await this.resolveStaff(actor);
     // Check-out location is always captured so admins can see where staff
-    // left from (Attendance → Open map).
-    if (!isValidCoordinate(dto.latitude, dto.longitude)) {
+    // left from (Attendance → Open map). The app may instead say the phone's
+    // location is off: the check-out is then accepted and the day is absent.
+    if (!isValidCoordinate(dto.latitude, dto.longitude) && dto.locationOff !== true) {
       throw new BadRequestException(
         'Your location is required to check out. Allow location access and try again.',
       );
@@ -284,15 +343,25 @@ export class AttendanceService {
         `You applied for overtime until ${clockAt(overtimeEndsAt)}. Stay checked in and check out when you finish. If you are leaving early, check out after ${clockAt(atLocalMinutes(record.checkInTime, shift.checkOutBy))}.`,
       );
     }
-    const updated = await this.closeAttendance(record, now, actor.companyId, {
-      latitude: dto.latitude,
-      longitude: dto.longitude,
-    });
+    const updated = await this.closeAttendance(
+      record,
+      now,
+      actor.companyId,
+      { latitude: dto.latitude, longitude: dto.longitude },
+      // Staff checking out themselves must send their current location; with
+      // location off the day is marked absent.
+      { requireDeviceLocation: true },
+    );
     if (!updated) throw new BadRequestException('You have already checked out today');
     await this.audit.log({
       action: 'ATTENDANCE_CHECK_OUT', module: 'attendance',
       entity: 'Attendance', entityId: record.id, userId: actor.id,
-      newValues: { workingMinutes: updated.workingMinutes } as unknown as Prisma.InputJsonValue,
+      newValues: {
+        workingMinutes: updated.workingMinutes,
+        ...(updated.checkOutLocationSource === CHECK_OUT_LOCATION_OFF
+          ? { status: updated.status, locationOff: true }
+          : {}),
+      } as unknown as Prisma.InputJsonValue,
     });
     return attendanceResponse(updated);
   }
@@ -310,14 +379,20 @@ export class AttendanceService {
     checkOutTime: Date,
     companyId: string | null | undefined,
     location?: { latitude?: number; longitude?: number },
+    options: { requireDeviceLocation?: boolean } = {},
   ): Promise<AttendanceRecord | null> {
     if (!record.checkInTime) return null;
-    // No device location (automatic check-out): fall back to the staff
-    // member's last known location that day so admins still see where they were.
     const deviceLocation = isValidCoordinate(location?.latitude, location?.longitude)
       ? { latitude: location!.latitude!, longitude: location!.longitude! }
       : null;
-    const lastKnown = deviceLocation ? null : await this.lastKnownLocation(record.id, checkOutTime);
+    // A staff member checking out with location off: the day is marked absent.
+    const locationOff = options.requireDeviceLocation === true && !deviceLocation;
+    // Automatic check-out: only the phone's live location counts, sent in
+    // answer to the end-of-day request. Never a last known location; without
+    // a live one the day is a half day.
+    const automatic = !deviceLocation && !locationOff;
+    const live = automatic ? await this.liveCheckOutLocation(record.id, checkOutTime) : null;
+    const notCaptured = automatic && !live;
     const overtime = await this.prisma.overtime.findFirst({
       where: { attendanceId: record.id, status: { not: OvertimeStatus.REJECTED } },
       select: { id: true, durationMinutes: true },
@@ -329,16 +404,23 @@ export class AttendanceService {
     const minHalfDay = await this.settings.getNumber(
       SETTING_KEYS.MIN_HALF_DAY_MINUTES, 240, companyId ?? undefined,
     );
-    const status = workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status;
+    const status = locationOff
+      ? AttendanceStatus.ABSENT
+      : notCaptured || workingMinutes < minHalfDay ? AttendanceStatus.HALF_DAY : record.status;
     const closed = await this.prisma.attendance.updateMany({
       where: { id: record.id, checkOutTime: null },
       data: {
         checkOutTime: cappedCheckOut,
-        checkOutLatitude: deviceLocation?.latitude ?? lastKnown?.latitude ?? null,
-        checkOutLongitude: deviceLocation?.longitude ?? lastKnown?.longitude ?? null,
-        checkOutLocationSource: deviceLocation ? 'DEVICE' : lastKnown ? 'LAST_KNOWN' : null,
-        checkOutLocationAt: deviceLocation ? cappedCheckOut : lastKnown?.at ?? null,
-        workingMinutes,
+        checkOutLatitude: deviceLocation?.latitude ?? live?.latitude ?? null,
+        checkOutLongitude: deviceLocation?.longitude ?? live?.longitude ?? null,
+        checkOutLocationSource: deviceLocation
+          ? 'DEVICE'
+          : locationOff ? CHECK_OUT_LOCATION_OFF : live ? CHECK_OUT_LIVE : CHECK_OUT_NOT_CAPTURED,
+        checkOutLocationAt: deviceLocation ? cappedCheckOut : live?.at ?? null,
+        // An absent day counts no working time; a half day at most half the day.
+        workingMinutes: locationOff
+          ? 0
+          : notCaptured ? Math.min(workingMinutes, HALF_DAY_MINUTES) : workingMinutes,
         status,
       },
     });
@@ -372,6 +454,8 @@ export class AttendanceService {
         checkOutLocationSource: null,
         checkOutLocationAt: null,
         workingMinutes: null,
+        liveLocationRequests: 0,
+        liveLocationRequestedAt: null,
         ...(record.checkOutLocationSource === 'DEVICE'
           ? {
               lastLatitude: record.checkOutLatitude,
@@ -384,55 +468,24 @@ export class AttendanceService {
   }
 
   /**
-   * The newest location known for the staff member on this attendance day:
-   * the app's last foreground report, a service-report location they
-   * submitted after checking in, or (failing those) the check-in location.
+   * The phone's live location for an automatic check-out at [checkOutTime]:
+   * a location the app reported from LIVE_LOCATION_WINDOW_MINUTES before that
+   * time on (in answer to the end-of-day request, or while open). Older
+   * reports are not live and are never used.
    */
-  async lastKnownLocation(
+  async liveCheckOutLocation(
     attendanceId: string,
-    /** Service-report locations after this are ignored. */
-    until: Date,
+    checkOutTime: Date,
   ): Promise<{ latitude: number; longitude: number; at: Date } | null> {
     const attendance = await this.prisma.attendance.findUnique({
       where: { id: attendanceId },
-      select: {
-        checkInTime: true,
-        checkInLatitude: true,
-        checkInLongitude: true,
-        lastLatitude: true,
-        lastLongitude: true,
-        lastLocationAt: true,
-        employee: { select: { userId: true } },
-        manager: { select: { userId: true } },
-      },
+      select: { lastLatitude: true, lastLongitude: true, lastLocationAt: true },
     });
-    if (!attendance?.checkInTime) return null;
-    const candidates: { latitude: number; longitude: number; at: Date }[] = [];
-    if (isValidCoordinate(attendance.lastLatitude ?? undefined, attendance.lastLongitude ?? undefined) && attendance.lastLocationAt) {
-      candidates.push({ latitude: attendance.lastLatitude!, longitude: attendance.lastLongitude!, at: attendance.lastLocationAt });
-    }
-    const userId = attendance.employee?.userId ?? attendance.manager?.userId;
-    if (userId) {
-      const reportLocation = await this.prisma.serviceReportLocation.findFirst({
-        where: {
-          submittedById: userId,
-          recordedAt: { gte: attendance.checkInTime, lte: until },
-        },
-        orderBy: { recordedAt: 'desc' },
-        select: { latitude: true, longitude: true, capturedAt: true, recordedAt: true },
-      });
-      if (reportLocation) {
-        candidates.push({
-          latitude: Number(reportLocation.latitude),
-          longitude: Number(reportLocation.longitude),
-          at: reportLocation.capturedAt ?? reportLocation.recordedAt,
-        });
-      }
-    }
-    if (isValidCoordinate(attendance.checkInLatitude ?? undefined, attendance.checkInLongitude ?? undefined)) {
-      candidates.push({ latitude: attendance.checkInLatitude!, longitude: attendance.checkInLongitude!, at: attendance.checkInTime });
-    }
-    return candidates.sort((a, b) => b.at.getTime() - a.at.getTime())[0] ?? null;
+    if (!attendance?.lastLocationAt) return null;
+    if (!isValidCoordinate(attendance.lastLatitude ?? undefined, attendance.lastLongitude ?? undefined)) return null;
+    const liveFrom = checkOutTime.getTime() - LIVE_LOCATION_WINDOW_MINUTES * 60_000;
+    if (attendance.lastLocationAt.getTime() < liveFrom) return null;
+    return { latitude: attendance.lastLatitude!, longitude: attendance.lastLongitude!, at: attendance.lastLocationAt };
   }
 
   /**
@@ -533,7 +586,8 @@ export class AttendanceService {
       const dayOvertimes = overtimeByDay.get(date) ?? [];
       const approved = overtimeMinutes(dayOvertimes, OvertimeStatus.APPROVED);
       const pending = overtimeMinutes(dayOvertimes, OvertimeStatus.PENDING);
-      const worked = !!record?.checkInTime;
+      // Checked out with location off: absent, even with check-in times.
+      const worked = !!record?.checkInTime && record.status !== AttendanceStatus.ABSENT;
       // Today's shortfall is not final until the day ends.
       const open = worked && !record?.checkOutTime;
       const split = creditForAttendance(record, approved);
@@ -558,10 +612,11 @@ export class AttendanceService {
         checkOutTime: record?.checkOutTime ?? null,
         checkInLatitude: record?.checkInLatitude ?? null,
         checkInLongitude: record?.checkInLongitude ?? null,
-        checkOutLatitude: record?.checkOutLatitude ?? null,
-        checkOutLongitude: record?.checkOutLongitude ?? null,
+        // An old last-known check-out location is never shown.
+        checkOutLatitude: record?.checkOutLocationSource === 'LAST_KNOWN' ? null : record?.checkOutLatitude ?? null,
+        checkOutLongitude: record?.checkOutLocationSource === 'LAST_KNOWN' ? null : record?.checkOutLongitude ?? null,
         autoCheckedOut: !!record?.checkOutTime && (
-          record.checkOutLocationSource === 'LAST_KNOWN' ||
+          [CHECK_OUT_LIVE, CHECK_OUT_NOT_CAPTURED, 'LAST_KNOWN'].includes(record.checkOutLocationSource ?? '') ||
           (record.checkOutLocationSource == null && record.checkOutLatitude == null)
         ),
         checkOutLocationSource: record?.checkOutLocationSource ?? null,

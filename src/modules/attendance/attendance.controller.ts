@@ -1,3 +1,5 @@
+import { Public } from '../../common/decorators/public.decorator';
+import { Throttle } from '@nestjs/throttler';
 import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
@@ -6,7 +8,7 @@ import { ResponseMessage } from '../../common/decorators/response-message.decora
 import { Roles } from '../../common/decorators/roles.decorator';
 import { AuthUser } from '../../common/types/auth.types';
 import { AttendanceService } from './attendance.service';
-import { CheckInDto, CheckOutDto, ListAttendanceDto, MonthlyReportDto, RegularizeAttendanceDto } from './dto/attendance.dto';
+import { CheckInDto, CheckOutDto, ListAttendanceDto, LiveLocationDto, MonthlyReportDto, RegularizeAttendanceDto } from './dto/attendance.dto';
 
 @ApiTags('attendance')
 @ApiBearerAuth()
@@ -39,6 +41,16 @@ export class AttendanceController {
   @ResponseMessage('Location recorded')
   reportLocation(@CurrentUser() user: AuthUser, @Body() dto: CheckInDto) {
     return this.attendance.reportLocation(dto, user);
+  }
+
+  @Public()
+  @Post('live-location')
+  @HttpCode(200)
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @ApiOperation({ summary: "The phone's live location, answering the end-of-day request (signed, no login)" })
+  @ResponseMessage('Location recorded')
+  reportLiveLocation(@Body() dto: LiveLocationDto) {
+    return this.attendance.reportLiveLocation(dto);
   }
 
   @Get('today')

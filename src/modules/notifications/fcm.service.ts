@@ -100,6 +100,41 @@ export class FcmService {
     return mobileSent + webSent;
   }
 
+  /**
+   * A data-only, high-priority push to the user's phones (no visible
+   * notification): the app handles it in the background, e.g. to send its
+   * live location. Browsers are skipped.
+   */
+  async sendSilentToUser(userId: string, data: Record<string, string>): Promise<number> {
+    const tokens = await this.prisma.deviceToken.findMany({
+      where: { userId, isActive: true, platform: { not: DevicePlatform.WEB } },
+      select: { id: true, token: true },
+    });
+    if (tokens.length === 0) return 0;
+    await this.initialization;
+    if (!this.app || this.initFailed) return 0;
+    try {
+      const { getMessaging } = await import('firebase-admin/messaging');
+      const response = await getMessaging().sendEachForMulticast({
+        tokens: tokens.map((t) => t.token),
+        data,
+        // Wakes the app even when it is closed; expires quickly because a
+        // late location is no use.
+        android: { priority: 'high', ttl: 5 * 60 * 1000 },
+        apns: {
+          headers: { 'apns-priority': '5', 'apns-push-type': 'background' },
+          payload: { aps: { 'content-available': 1 } },
+        },
+      });
+      return response.successCount;
+    } catch (error) {
+      this.logger.error(
+        `FCM silent send failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 0;
+    }
+  }
+
   private async sendFcm(
     tokens: { id: string; token: string }[],
     payload: { title: string; body: string; data?: Record<string, string> },

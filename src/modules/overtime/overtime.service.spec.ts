@@ -16,6 +16,7 @@ function setup(attendanceRecord: Record<string, unknown> | null = null) {
     attendance: {
       findFirst: jest.fn().mockResolvedValue(attendanceRecord),
       findMany: jest.fn().mockResolvedValue([]),
+      update: jest.fn().mockResolvedValue({}),
     },
     workAssignment: {
       findFirst: jest.fn().mockResolvedValue({ id: 'assignment-1' }),
@@ -37,11 +38,13 @@ function setup(attendanceRecord: Record<string, unknown> | null = null) {
     closeAttendance: jest.fn().mockResolvedValue({ id: 'attendance-1' }),
     reopenForOvertime: jest.fn().mockResolvedValue(undefined),
     approvedEarlyStart: jest.fn().mockResolvedValue(null),
+    liveLocationTicket: jest.fn((attendanceId: string) => ({ type: 'LIVE_LOCATION_REQUEST', attendanceId, expires: '1', signature: 'sig' })),
   };
   const audit = { log: jest.fn().mockResolvedValue(undefined) };
   const notifications = {
     notify: jest.fn().mockResolvedValue(undefined),
     notifyCompanyRoles: jest.fn().mockResolvedValue(undefined),
+    requestLiveLocation: jest.fn().mockResolvedValue(1),
   };
   const service = new OvertimeService(
     prisma as never,
@@ -204,6 +207,57 @@ describe('OvertimeService', () => {
     prisma.attendance.findMany.mockResolvedValue([openDay([])] as never);
     await at(instant, () => service.autoCheckoutAfterStandardShift());
     expect(attendance.closeAttendance).not.toHaveBeenCalled();
+  });
+
+  describe('live location before the automatic check-out', () => {
+    const live = (extra: Record<string, unknown>) => ({
+      ...openDay([]), lastLocationAt: null, liveLocationRequests: 0, liveLocationRequestedAt: null, ...extra,
+    });
+
+    it('asks the phone for its live location at 17:30', async () => {
+      const { service, prisma, notifications } = setup();
+      prisma.attendance.findMany.mockResolvedValue([live({})] as never);
+      await at('2026-11-12T12:00:20.000Z', () => service.autoCheckoutAfterStandardShift());
+      expect(notifications.requestLiveLocation).toHaveBeenCalledWith('employee-user-1', expect.objectContaining({ type: 'LIVE_LOCATION_REQUEST', attendanceId: 'attendance-1' }));
+      expect(prisma.attendance.update).toHaveBeenCalledWith({
+        where: { id: 'attendance-1' },
+        data: { liveLocationRequests: 1, liveLocationRequestedAt: new Date('2026-11-12T12:00:20.000Z') },
+      });
+    });
+
+    it.each([
+      ['before 17:30', '2026-11-12T11:58:00.000Z', {}],
+      ['two minutes after the first request', '2026-11-12T12:02:00.000Z', { liveLocationRequests: 1, liveLocationRequestedAt: new Date('2026-11-12T12:00:00.000Z') }],
+      ['after three requests', '2026-11-12T12:14:00.000Z', { liveLocationRequests: 3, liveLocationRequestedAt: new Date('2026-11-12T12:10:00.000Z') }],
+      ['once a live location came in', '2026-11-12T12:06:00.000Z', { lastLocationAt: new Date('2026-11-12T12:00:30.000Z'), liveLocationRequests: 1, liveLocationRequestedAt: new Date('2026-11-12T12:00:00.000Z') }],
+    ])('does not ask again %s', async (_label, instant, extra) => {
+      const { service, prisma, notifications } = setup();
+      prisma.attendance.findMany.mockResolvedValue([live(extra)] as never);
+      await at(instant, () => service.autoCheckoutAfterStandardShift());
+      expect(notifications.requestLiveLocation).not.toHaveBeenCalled();
+    });
+
+    it('asks again five minutes later when nothing came in', async () => {
+      const { service, prisma, notifications } = setup();
+      prisma.attendance.findMany.mockResolvedValue([
+        live({ liveLocationRequests: 1, liveLocationRequestedAt: new Date('2026-11-12T12:00:00.000Z') }),
+      ] as never);
+      await at('2026-11-12T12:05:10.000Z', () => service.autoCheckoutAfterStandardShift());
+      expect(notifications.requestLiveLocation).toHaveBeenCalledTimes(1);
+      expect(prisma.attendance.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ liveLocationRequests: 2 }),
+      }));
+    });
+
+    it('tells staff when the day became a half day without a live location', async () => {
+      const { service, prisma, attendance, notifications } = setup();
+      attendance.closeAttendance.mockResolvedValue({ id: 'attendance-1', checkOutLocationSource: 'NOT_CAPTURED' } as never);
+      prisma.attendance.findMany.mockResolvedValue([live({})] as never);
+      await at('2026-11-12T12:16:30.000Z', () => service.autoCheckoutAfterStandardShift());
+      expect(notifications.notify).toHaveBeenCalledWith(expect.objectContaining({
+        message: expect.stringContaining('marked Half Day'),
+      }));
+    });
   });
 
   it('at 17:30 asks everyone still checked in to confirm check-out', async () => {

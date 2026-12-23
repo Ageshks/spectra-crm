@@ -245,6 +245,8 @@ export interface CreditableAttendance {
   workingMinutes: number | null;
   /** Approved early start of the day; null or missing: 9:00. */
   shiftStartMinutes?: number | null;
+  /** An ABSENT day counts like a day without a check-in (no shortfall). */
+  status?: string | null;
 }
 
 /**
@@ -260,7 +262,7 @@ export const creditForAttendance = (
   attendance: CreditableAttendance | null | undefined,
   approvedOvertimeMinutes: number,
 ): DailyCredit => {
-  if (!attendance?.checkInTime) {
+  if (!attendance?.checkInTime || attendance.status === 'ABSENT') {
     return {
       ...computeDailyCredit(REQUIRED_DAILY_MINUTES, approvedOvertimeMinutes),
       regularMinutes: 0,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  creditForAttendance,
   isEarlyStartTime,
   activeCheckInWindow,
   checkInStatus,
@@ -166,5 +167,18 @@ describe('temp staff check-in', () => {
     expect(activeCheckInWindow(new Date('2026-12-22T11:00:00.000Z'), 'any', true)?.label).toBe('special'); // 16:30
     expect(checkInStatus(new Date('2026-12-22T11:00:00.000Z'), 'any', true).specialCheckInUntil).toBe('17:30');
     expect(checkInStatus(new Date('2026-12-22T06:30:00.000Z'), null, true)).toMatchObject({ open: true, window: 'temp', tempStaff: true });
+  });
+});
+
+describe('creditForAttendance on an absent day', () => {
+  it('counts an absent day with check-in times like a day without one', () => {
+    const absent = creditForAttendance({
+      checkInTime: new Date('2026-11-18T03:35:00.000Z'),
+      checkOutTime: new Date('2026-11-18T12:00:00.000Z'),
+      workingMinutes: 0,
+      status: 'ABSENT',
+    }, 0);
+    expect(absent.regularMinutes).toBe(0);
+    expect(absent.remainingShortfallMinutes).toBe(0);
   });
 });

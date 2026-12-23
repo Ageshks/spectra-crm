@@ -77,6 +77,22 @@ export class NotificationsService {
    * Notifies every active user with one of [roles] in the company (e.g. the
    * admins and managers who must act on an overtime request).
    */
+  /**
+   * Asks the staff member's phone, silently, to send its live location now
+   * (used for the automatic end-of-day check-out). Never throws.
+   */
+  async requestLiveLocation(userId: string, ticket: Record<string, string>): Promise<number> {
+    try {
+      return await this.fcm.sendSilentToUser(userId, ticket);
+    } catch (error) {
+      this.logger.error(
+        `Live location request for attendance ${ticket.attendanceId} failed`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      return 0;
+    }
+  }
+
   async notifyCompanyRoles(
     companyId: string | null | undefined,
     roles: Role[],

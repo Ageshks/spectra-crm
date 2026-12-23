@@ -2,9 +2,10 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { NotificationType, OvertimePaymentStatus, OvertimeStatus, Prisma, Role, WorkAssignmentStatus } from '@prisma/client';
+import { AttendanceStatus, NotificationType, OvertimePaymentStatus, OvertimeStatus, Prisma, Role, WorkAssignmentStatus } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
 import { AuditService } from '../../common/audit/audit.module';
 import { AuthUser } from '../../common/types/auth.types';
@@ -36,7 +37,15 @@ import {
   shiftFor,
   workdayEndOn,
 } from '../attendance/attendance-policy';
-import { AttendanceService } from '../attendance/attendance.service';
+import {
+  AttendanceService,
+  CHECK_OUT_NOT_CAPTURED,
+  LIVE_LOCATION_WINDOW_MINUTES,
+} from '../attendance/attendance.service';
+
+/** Silent live-location requests per automatic check-out, and the gap between them. */
+const LIVE_LOCATION_MAX_REQUESTS = 3;
+const LIVE_LOCATION_RETRY_MINUTES = 5;
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   CreateOvertimeDto,
@@ -129,6 +138,8 @@ type OvertimeOwner = { employeeId: string; managerId?: never } | { managerId: st
 
 @Injectable()
 export class OvertimeService {
+  private readonly logger = new Logger(OvertimeService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -221,6 +232,11 @@ export class OvertimeService {
     }
     if (!record?.checkInTime) {
       throw new BadRequestException('Overtime requires an attendance check-in for that day');
+    }
+    if (isStaffRequest && record.status === AttendanceStatus.ABSENT) {
+      throw new BadRequestException(
+        'You checked out with location turned off, so today is marked absent. Overtime cannot be requested.',
+      );
     }
     const dayEnd = shiftFor(record.shiftStartMinutes).end;
     const dayEndText = formatClock(dayEnd);
@@ -492,8 +508,36 @@ export class OvertimeService {
   }
 
   /**
+   * From the end of each open day until its automatic check-out, asks the
+   * phone (silent push) for its live location, up to LIVE_LOCATION_MAX_REQUESTS
+   * times, LIVE_LOCATION_RETRY_MINUTES apart, unless a live one already came in.
+   */
+  private async requestLiveLocations(
+    attendance: { id: string; lastLocationAt: Date | null; liveLocationRequests: number; liveLocationRequestedAt: Date | null },
+    plan: { autoCheckOutAt: Date; autoCloseFrom: Date },
+    userId: string | undefined,
+    now: Date,
+  ): Promise<void> {
+    if (!userId || now < plan.autoCheckOutAt || now >= plan.autoCloseFrom) return;
+    const liveFrom = plan.autoCheckOutAt.getTime() - LIVE_LOCATION_WINDOW_MINUTES * 60_000;
+    if (attendance.lastLocationAt && attendance.lastLocationAt.getTime() >= liveFrom) return;
+    if (attendance.liveLocationRequests >= LIVE_LOCATION_MAX_REQUESTS) return;
+    const last = attendance.liveLocationRequestedAt;
+    // A request made before this end (e.g. for a changed overtime end) does not count.
+    const lastForThisEnd = last && last.getTime() >= plan.autoCheckOutAt.getTime() ? last : null;
+    if (lastForThisEnd && now.getTime() - lastForThisEnd.getTime() < LIVE_LOCATION_RETRY_MINUTES * 60_000) return;
+    const requests = lastForThisEnd ? attendance.liveLocationRequests + 1 : 1;
+    await this.prisma.attendance.update({
+      where: { id: attendance.id },
+      data: { liveLocationRequests: requests, liveLocationRequestedAt: now },
+    });
+    await this.notifications.requestLiveLocation(userId, this.attendance.liveLocationTicket(attendance.id, now));
+  }
+
+  /**
    * Checks out everyone who has not done so by their deadline (checkOutPlan),
-   * with their last known location. Without overtime: after 17:45, recorded
+   * with the phone's live location (asked for from the end of the day). With
+   * no live location the day is a half day. Without overtime: after 17:45, recorded
    * at 17:30 (both earlier after an early start). With overtime: 15 minutes after its planned
    * end, recorded at that end, and the full overtime counts. Runs every minute so it also closes
    * any day left open (e.g. server downtime).
@@ -516,6 +560,9 @@ export class OvertimeService {
         checkInTime: true,
         status: true,
         shiftStartMinutes: true,
+        lastLocationAt: true,
+        liveLocationRequests: true,
+        liveLocationRequestedAt: true,
         overtimes: { select: { status: true, endTime: true, approvedAt: true } },
         employee: {
           select: {
@@ -541,9 +588,14 @@ export class OvertimeService {
     for (const attendance of attendances) {
       if (!attendance.checkInTime) continue;
       const plan = checkOutPlan(attendance.checkInTime, attendance.overtimes ?? [], attendance.shiftStartMinutes);
-      if (now < plan.autoCloseFrom) continue;
       const userId = attendance.employee?.userId ?? attendance.manager?.userId;
       const companyId = attendance.employee?.companyId ?? attendance.manager?.companyId;
+      if (now < plan.autoCloseFrom) {
+        await this.requestLiveLocations(attendance, plan, userId, now).catch((error: unknown) =>
+          this.logger.warn(`Live location request failed: ${error instanceof Error ? error.message : String(error)}`),
+        );
+        continue;
+      }
       const closed = await this.attendance.closeAttendance(
         attendance,
         plan.autoCheckOutAt,
@@ -553,7 +605,10 @@ export class OvertimeService {
       const hasOngoingWork = attendance.employee
         ? attendance.employee.assignments.length > 0
         : (attendance.manager?.workOrders.length ?? 0) > 0;
-      const text = `You did not check out by ${clockAt(plan.checkOutBy)}, so you were checked out automatically at ${clockAt(plan.autoCheckOutAt)} with your last known location.`;
+      const captured = closed.checkOutLocationSource !== CHECK_OUT_NOT_CAPTURED;
+      const text = captured
+        ? `You did not check out by ${clockAt(plan.checkOutBy)}, so you were checked out automatically at ${clockAt(plan.autoCheckOutAt)} with your phone's live location.`
+        : `You did not check out by ${clockAt(plan.checkOutBy)}, so you were checked out automatically at ${clockAt(plan.autoCheckOutAt)}. Your phone's live location could not be captured, so today is marked Half Day. Check out yourself by ${clockAt(plan.checkOutBy)} to avoid this.`;
       await this.notifications.notify({
         userId,
         title: 'Auto checked out',

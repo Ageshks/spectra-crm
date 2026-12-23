@@ -1015,6 +1015,9 @@ model Attendance {
   lastLatitude           Float?
   lastLongitude          Float?
   lastLocationAt         DateTime?
+  /// Silent pushes sent asking the phone for its live location at the end of the day.
+  liveLocationRequests    Int       @default(0)
+  liveLocationRequestedAt DateTime?
   workingMinutes    Int?
   /// Approved early start of this day, minutes after local midnight (e.g.
   /// 420 = 7:00). Null: the regular 9:00 start. Set at check-in.
